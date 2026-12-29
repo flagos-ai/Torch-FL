@@ -253,6 +253,51 @@ def test_identity_device_count_failure_keeps_diagnostic_json(
     assert identity["current_device"] == 0
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_kunlunxin_kernel_evidence_limits_output_to_exposed_xpu_faults(
+    monkeypatch, available
+):
+    spec = importlib.util.spec_from_file_location(
+        "identity_probe", SCRIPTS / "record_hardware_identity.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cursor = 12.0
+    devices = {"xpu0": "0000:03:00.0"}
+
+    def dmesg(command, **kwargs):
+        assert command == ["dmesg", "--color=never"]
+        assert kwargs["timeout"] == 5
+        if not available:
+            raise PermissionError("kernel log unavailable")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "[ 11.000001] KLRM: (PCI:0000:03:00): previous task timeout\n"
+                "[ 13.000001] KLRM: (PCI:0000:03:00): mark sess error(errno= XPUERR_KEXCEPTION), pid= 123\n"
+                "[ 14.000000] KLRM: (PCI:0000:03:00.0): cluster[5]: reason[29] task timeout\n"
+                "[ 15.000000] KLRM: (PCI:0000:03:00): normal event\n"
+                "[ 16.000000] KLRM: (PCI:0000:2e:00): other card task timeout\n"
+            ),
+        )
+
+    monkeypatch.setattr(module.subprocess, "run", dmesg)
+    assert module.kernel_log_cursor() == (16.0 if available else None)
+    assert module.get_xpu_kernel_errors(
+        {"xpu_pci_devices": devices, "xpu_log_cursor": cursor}
+    ) == {
+        "xpu_pci_devices": devices,
+        "kernel_log_available": available,
+        "errors": [
+            {"pci_bus": "0000:03:00", "event": "XPUERR_KEXCEPTION"},
+            {"pci_bus": "0000:03:00", "event": "task timeout"},
+        ]
+        if available
+        else [],
+    }
+
+
 def test_nightly_keeps_all_existing_groups_and_isolates_cuda_profiling():
     manifest = yaml.safe_load((ROOT / ".github/integration-manifest.yml").read_text())
     known = _load_platforms(CONFIGS)

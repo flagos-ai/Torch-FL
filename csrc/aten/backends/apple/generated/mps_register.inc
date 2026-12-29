@@ -66,6 +66,7 @@
   m.impl("gt.Scalar", WrapperGtScalar);
   m.impl("gt.Tensor", WrapperGtTensor);
   m.impl("index.Tensor", WrapperIndexTensor);
+  m.impl("index_add.out", WrapperIndexAddOut);
   m.impl("index_select", WrapperIndexSelect);
   m.impl("isinf", WrapperIsinf);
   m.impl("isnan", WrapperIsnan);
@@ -129,3 +130,4 @@
   m.impl("trunc", WrapperTrunc);
   m.impl("unsqueeze", WrapperUnsqueeze);
   m.impl("where.self", WrapperWhereSelf);
+  m.impl("zero_", WrapperZeroInplace);

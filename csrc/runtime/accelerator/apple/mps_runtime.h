@@ -29,7 +29,6 @@
 
 #include <flagos.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -76,14 +75,13 @@ struct StreamState {
   id<MTLCommandQueue> queue = nil;
   std::mutex commit_mutex;
   id<MTLCommandBuffer> last_committed = nil;
-  // Monotonic signal value, incremented per event recorded on this queue. Every
-  // MTLSharedEvent carries one counter, so a value taken from it uniquely names
-  // one record point and can never be confused with an earlier one.
-  std::atomic<uint64_t> signal_counter{0};
 };
 
 // One shared event and the record point it currently describes.
 struct EventState {
+  // A cross-queue record replaces the shared timeline. Readers must take
+  // the corresponding signal value and timeline together.
+  std::mutex record_mutex;
   id<MTLSharedEvent> shared = nil;
   // The signal value EventRecord encoded, and the command buffer carrying it.
   // The buffer is kept (not just the value) so EventElapsedTime can read the

@@ -1,0 +1,17 @@
+  elem::CheckDevice(self, "$op");
+  elem::CheckDtype(self, "$op");
+  const Tensor src = self.is_contiguous() ? self : self.contiguous();
+  const auto dt = dtype.value_or(c10::isIntegralType(src.scalar_type(), true)
+                                     ? at::kLong : src.scalar_type());
+  Tensor out = at::empty({}, src.options().dtype(dt));
+  const int64_t n = src.numel();
+  if (elem::IsFloatType(dt)) {
+    double acc = 0.0;
+    for (int64_t i = 0; i < n; ++i) acc += elem::ReadD(src, i);
+    elem::WriteD(out, 0, acc);
+  } else {
+    int64_t acc = 0;
+    for (int64_t i = 0; i < n; ++i) acc += elem::ReadI(src, i);
+    elem::WriteI(out, 0, acc);
+  }
+  return out;

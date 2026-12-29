@@ -186,6 +186,8 @@ def activate():
         )
     for name, abi, address, _ in bindings:
         torch.ops.flagos.native_vendor_register(vendor, name, abi, address)
+    if vendor == "hygon":
+        _module.register_fp64_copy()
 
 
 def audit():

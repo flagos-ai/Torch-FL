@@ -15,7 +15,9 @@
 """Native ACL stream and event wrappers for Ascend on CPU-only torch builds."""
 
 import ctypes
+from functools import lru_cache
 import os
+import sys
 
 import torch
 
@@ -24,6 +26,12 @@ try:
     _acl = ctypes.CDLL("libascendcl.so")
 except OSError:
     _acl = None
+
+
+_ACL_EVENT_SYNC = 1
+_ACL_STREAM_STATUS_COMPLETE = 0
+_ACL_EVENT_RECORDED_STATUS_COMPLETE = 1
+_ACL_EVENT_WAIT_STATUS_COMPLETE = 0
 
 
 def _configure_acl() -> None:
@@ -49,9 +57,13 @@ def _configure_acl() -> None:
     _acl.aclrtStreamWaitEvent.restype = ctypes.c_int
     _acl.aclrtSynchronizeEvent.argtypes = [void_p]
     _acl.aclrtSynchronizeEvent.restype = ctypes.c_int
-    query_event = getattr(_acl, "aclrtQueryEventStatus", None)
-    if query_event is None:
+    # The recorded-status and wait-status enums use opposite completion values.
+    if hasattr(_acl, "aclrtQueryEventStatus"):
+        query_event = _acl.aclrtQueryEventStatus
+        _acl._flagos_event_complete = _ACL_EVENT_RECORDED_STATUS_COMPLETE
+    else:
         query_event = _acl.aclrtQueryEventWaitStatus
+        _acl._flagos_event_complete = _ACL_EVENT_WAIT_STATUS_COMPLETE
     query_event.argtypes = [void_p, ctypes.POINTER(ctypes.c_int)]
     query_event.restype = ctypes.c_int
     _acl._flagos_query_event = query_event
@@ -64,10 +76,6 @@ def _configure_acl() -> None:
 
 
 _configure_acl()
-
-_ACL_EVENT_SYNC = 1
-_ACL_STREAM_STATUS_COMPLETE = 0
-_ACL_EVENT_WAIT_STATUS_COMPLETE = 0
 
 
 def _handle(value) -> ctypes.c_void_p:
@@ -119,6 +127,19 @@ def _flush_host_submissions() -> None:
     flush = getattr(_stream_api(), "FlagosAscendFlushHostSubmissions", None)
     if flush is not None:
         _check(flush(), "Ascend host submission")
+
+
+@lru_cache(maxsize=1)
+def supports_selected_stream_blocking_copies() -> bool:
+    """Report whether the loaded native runtime waits on selected streams."""
+    probe = getattr(
+        _stream_api(), "FlagosAscendSupportsSelectedStreamBlockingCopies", None
+    )
+    if probe is None:
+        return False
+    probe.argtypes = []
+    probe.restype = ctypes.c_bool
+    return bool(probe())
 
 
 class AclEvent:
@@ -174,11 +195,9 @@ class AclEvent:
 
     def query(self) -> bool:
         status = ctypes.c_int()
-        _check(
-            _acl._flagos_query_event(self._handle, ctypes.byref(status)),
-            "aclrtQueryEventWaitStatus",
-        )
-        return status.value == _ACL_EVENT_WAIT_STATUS_COMPLETE
+        query_event = _acl._flagos_query_event
+        _check(query_event(self._handle, ctypes.byref(status)), query_event.__name__)
+        return status.value == _acl._flagos_event_complete
 
     def elapsed_time(self, end_event) -> float:
         elapsed = ctypes.c_float()
@@ -238,6 +257,10 @@ class AclStream:
     def __del__(self):
         handle = getattr(self, "_handle", None)
         if handle and getattr(self, "_owns_handle", False) and _acl is not None:
+            core = (getattr(sys, "modules", None) or {}).get("torch_fl._C")
+            prepare = getattr(core, "_prepare_stream_destroy", None)
+            if prepare is not None:
+                prepare(handle)
             _acl.aclrtDestroyStream(_handle(handle))
             self._handle = None
 

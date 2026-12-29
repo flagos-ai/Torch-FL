@@ -269,6 +269,42 @@ _OOB_TYPE_DIVERGENT = frozenset(
 )
 
 
+@pytest.mark.dcu
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_vector_index_reports_bad_lane_and_recovers(dtype):
+    source = torch.arange(17).to(DEVICE)
+    positions = torch.zeros(2049, dtype=dtype)
+    for bad in [17, -18]:
+        positions[-1] = bad
+        with pytest.raises(IndexError):
+            source[positions.to(DEVICE)]
+    positions[-1] = -1
+    with pytest.raises(IndexError):
+        source.index_select(0, positions.to(DEVICE))
+    torch.testing.assert_close(
+        source[positions.to(DEVICE)].cpu(), torch.arange(17)[positions]
+    )
+
+
+@pytest.mark.dcu
+@pytest.mark.parametrize("bad", [-1, 4])
+def test_index_add_rejects_strided_out_of_range_before_writeback(bad):
+    target = _x(DEVICE).clone()
+    before = target.cpu()
+    index = _j([0, 97, bad, 97], DEVICE)[::2]
+    source = torch.ones(2, 6, device=DEVICE)
+    with pytest.raises(IndexError):
+        target.index_add_(0, index, source, alpha=2)
+    torch.testing.assert_close(target.cpu(), before)
+
+
+@pytest.mark.dcu
+def test_matrix_selection_checks_indices_with_an_empty_outer_axis():
+    source = torch.empty(0, 3, device=DEVICE)
+    with pytest.raises(IndexError):
+        source.index_select(1, torch.tensor([3]).to(DEVICE))
+
+
 class TestIndexValueBounds:
     """An out-of-range index *value* has to raise, not address memory.
 
@@ -354,25 +390,21 @@ class TestIndexValueBounds:
         [pytest.param(*c, id=c[0]) for c in _OOB_CASES if c[0] in _OOB_TYPE_DIVERGENT],
     )
     def test_unclaimed_index_select_preserves_the_cpu_exception_type(self, name, run):
-        # The two cases in _OOB_TYPE_DIVERGENT report RuntimeError on the CPU and
-        # IndexError here. This pins the choice so that changing it is deliberate,
-        # and so that the divergence cannot widen unnoticed: every other case is
-        # held to the CPU's type by the test above.
+        # The two CPU fast paths raise RuntimeError. The device guards raise
+        # IndexError when they own the call. Native Host can register its
+        # index_select guard directly, independently of the backend config.
         with pytest.raises((IndexError, RuntimeError)) as on_cpu:
             run("cpu")
         with pytest.raises((IndexError, RuntimeError)) as on_device:
             run(DEVICE)
 
         assert type(on_cpu.value) is RuntimeError
-        # A non-leading index_select uses the CPU implementation on the
-        # admitted DCU route. The generated guards raise IndexError when they
-        # own the operator; the CPU fast path raises RuntimeError.
-        from backend_conf import routed_backend_or_none
-
+        has_device_index_select = torch._C._dispatch_has_kernel_for_dispatch_key(
+            "aten::index_select", "PrivateUse1"
+        )
         expected = (
             RuntimeError
-            if name == "index-select-nonleading-dim"
-            and routed_backend_or_none("index_select") is None
+            if name == "index-select-nonleading-dim" and not has_device_index_select
             else IndexError
         )
         assert type(on_device.value) is expected
