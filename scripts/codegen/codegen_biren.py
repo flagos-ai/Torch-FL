@@ -20,6 +20,9 @@ OPS = {
     "bmm": ("gemm", "sublasSgemmStridedBatched"),
     "gelu": ("gelu", None),
     "native_layer_norm": ("layer_norm", None),
+    "sigmoid": ("activation", "SUDNN_ACTIVATION_SIGMOID"),
+    "silu": ("activation", "SUDNN_ACTIVATION_SWISH"),
+    "tanh": ("activation", "SUDNN_ACTIVATION_TANH"),
 }
 
 GEMM = {
@@ -428,6 +431,29 @@ at::Tensor ConvertDense(const at::Tensor& input, at::ScalarType dtype) {
   return output;
 }
 
+at::Tensor Activation(const at::Tensor& self, sudnnActivationMode_t mode) {
+  if (self.numel() == 0) return at::empty(self.sizes(), self.options());
+  // suDNN Eager 1.8 rejects Half and truncates BF16 SiLU (e.g. at 0.25).
+  // Use the device cast's round-to-nearest-even for that output.
+  const bool bf16 = self.scalar_type() == at::kBFloat16 && mode != SUDNN_ACTIVATION_SWISH;
+  auto input = ConvertDense(self.contiguous(), bf16 ? at::kBFloat16 : at::kFloat);
+  auto out = at::empty(self.sizes(), input.options());
+  auto stream = reinterpret_cast<suStream_t>(GetCurrentStreamForDevice(self.get_device()));
+  TORCH_CHECK(stream != nullptr, "Missing current Biren stream");
+  ActivationResources resources;
+  resources.Init(stream, bf16 ? SUDNN_TENSOR_DATATYPE_BF16 : SUDNN_TENSOR_DATATYPE_FP32,
+                 static_cast<int>(self.numel()), mode);
+  // Even with beta=0, a NaN in recycled output storage contaminates the result.
+  const auto status = suMemsetAsync(out.data_ptr(), 0, out.nbytes(), stream);
+  TORCH_CHECK(status == suSuccess, "suMemsetAsync failed: ", suGetErrorString(status));
+  const float alpha = 1.f, beta = 0.f;
+  CheckDnn(sudnnActivationForward(resources.handle, resources.activation,
+                                  &alpha, resources.tensor, input.const_data_ptr(),
+                                  &beta, resources.tensor, out.data_ptr()),
+           "sudnnActivationForward");
+  return ConvertDense(out, self.scalar_type());
+}
+
 suError_t Binary(float* out, const float* a, const float* b,
                  float scalar_a, float scalar_b, float alpha, bool multiply,
                  int64_t count, suStream_t stream);
@@ -574,6 +600,14 @@ ADDMM_INIT = """\
 """
 
 CATEGORIES = {
+    "activation": """\
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type()) || self.numel() > INT_MAX) {{
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::{schema}>::call(self);
+  }}
+  return biren::Activation(self, {mode});""",
     "binary": """\
   const auto dtype = at::result_type(self, other);
   auto eligible = [](const at::Tensor& t) {{
@@ -769,12 +803,14 @@ def render():
     funcs = []
     registrations = []
     for op in sorted(OPS):
-        category, blas = OPS[op]
+        category, target = OPS[op]
         fn_type, dispatcher = schema_to_cpp_name(op)
         stem = fn_type[:-2] if fn_type.endswith("Fn") else fn_type
         impl = f"Biren{stem}"
         schema = op.replace(".", "_")
-        fmt = {"op": op, "blas": blas, "schema": schema}
+        fmt = {"op": op, "blas": target, "schema": schema}
+        if category == "activation":
+            fmt["mode"] = target
         signature = "const at::Tensor& self"
         args = "self"
         return_type = "at::Tensor"

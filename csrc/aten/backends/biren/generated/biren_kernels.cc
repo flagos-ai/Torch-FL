@@ -29,6 +29,12 @@
 #include <ATen/ops/native_layer_norm_ops.h>
 #include <ATen/ops/neg.h>
 #include <ATen/ops/neg_ops.h>
+#include <ATen/ops/sigmoid.h>
+#include <ATen/ops/sigmoid_ops.h>
+#include <ATen/ops/silu.h>
+#include <ATen/ops/silu_ops.h>
+#include <ATen/ops/tanh.h>
+#include <ATen/ops/tanh_ops.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/accumulate.h>
 #include <algorithm>
@@ -65,6 +71,29 @@ at::Tensor ConvertDense(const at::Tensor& input, at::ScalarType dtype) {
   auto output = at::empty(input.sizes(), input.options().dtype(dtype));
   CastInto(input, output);
   return output;
+}
+
+at::Tensor Activation(const at::Tensor& self, sudnnActivationMode_t mode) {
+  if (self.numel() == 0) return at::empty(self.sizes(), self.options());
+  // suDNN Eager 1.8 rejects Half and truncates BF16 SiLU (e.g. at 0.25).
+  // Use the device cast's round-to-nearest-even for that output.
+  const bool bf16 = self.scalar_type() == at::kBFloat16 && mode != SUDNN_ACTIVATION_SWISH;
+  auto input = ConvertDense(self.contiguous(), bf16 ? at::kBFloat16 : at::kFloat);
+  auto out = at::empty(self.sizes(), input.options());
+  auto stream = reinterpret_cast<suStream_t>(GetCurrentStreamForDevice(self.get_device()));
+  TORCH_CHECK(stream != nullptr, "Missing current Biren stream");
+  ActivationResources resources;
+  resources.Init(stream, bf16 ? SUDNN_TENSOR_DATATYPE_BF16 : SUDNN_TENSOR_DATATYPE_FP32,
+                 static_cast<int>(self.numel()), mode);
+  // Even with beta=0, a NaN in recycled output storage contaminates the result.
+  const auto status = suMemsetAsync(out.data_ptr(), 0, out.nbytes(), stream);
+  TORCH_CHECK(status == suSuccess, "suMemsetAsync failed: ", suGetErrorString(status));
+  const float alpha = 1.f, beta = 0.f;
+  CheckDnn(sudnnActivationForward(resources.handle, resources.activation,
+                                  &alpha, resources.tensor, input.const_data_ptr(),
+                                  &beta, resources.tensor, out.data_ptr()),
+           "sudnnActivationForward");
+  return ConvertDense(out, self.scalar_type());
 }
 
 suError_t Binary(float* out, const float* a, const float* b,
@@ -570,5 +599,41 @@ at::Tensor BirenNeg(const at::Tensor& self) {
 }
 
 REGISTER_IMPL_TO_DISPATCHER(NegFn, neg_dispatcher, Backend::kBiren, BirenNeg);
+
+at::Tensor BirenSigmoid(const at::Tensor& self) {
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type()) || self.numel() > INT_MAX) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::sigmoid>::call(self);
+  }
+  return biren::Activation(self, SUDNN_ACTIVATION_SIGMOID);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(SigmoidFn, sigmoid_dispatcher, Backend::kBiren, BirenSigmoid);
+
+at::Tensor BirenSilu(const at::Tensor& self) {
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type()) || self.numel() > INT_MAX) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::silu>::call(self);
+  }
+  return biren::Activation(self, SUDNN_ACTIVATION_SWISH);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(SiluFn, silu_dispatcher, Backend::kBiren, BirenSilu);
+
+at::Tensor BirenTanh(const at::Tensor& self) {
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type()) || self.numel() > INT_MAX) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::tanh>::call(self);
+  }
+  return biren::Activation(self, SUDNN_ACTIVATION_TANH);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(TanhFn, tanh_dispatcher, Backend::kBiren, BirenTanh);
 
 }  // namespace at::native::flagos

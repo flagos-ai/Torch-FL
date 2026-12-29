@@ -730,13 +730,49 @@ elseif(_flagos_is_biren)
           "build with -DFLAGOS_BUILD_VENDOR=OFF.")
     endif()
     set(SUBLAS_INCLUDE_DIR "${SUBLAS_HOME}/include")
+
+    flagos_resolve_sdk_root(SUDNN_EAGER_HOME "${SUPA_HOME}/../sudnn-eager" SUDNN_EAGER_HOME)
+    unset(SUDNN_EAGER_LIB CACHE)
+    find_library(SUDNN_EAGER_LIB NAMES sudnn_eager
+        PATHS "${SUDNN_EAGER_HOME}/lib" "${SUDNN_EAGER_HOME}/lib64" NO_DEFAULT_PATH)
+    flagos_resolve_sdk_root(SULIB_HOME "${SUPA_HOME}/../sulib" SULIB_HOME)
+    unset(SULIB_LIB CACHE)
+    find_library(SULIB_LIB NAMES sudnn
+        PATHS "${SULIB_HOME}/lib" "${SULIB_HOME}/lib64" NO_DEFAULT_PATH)
+    if(NOT EXISTS "${SUDNN_EAGER_HOME}/include/sudnn/sudnn_eager.h"
+       OR NOT SUDNN_EAGER_LIB
+       OR NOT EXISTS "${SULIB_HOME}/include/sudnn/sudnn_share.h"
+       OR NOT SULIB_LIB)
+      message(FATAL_ERROR
+          "FLAGOS_BUILD_VENDOR=ON but the Biren suDNN Eager SDK was not found "
+          "under the SDK root ${SUPA_HOME}/..: need "
+          "sudnn-eager/include/sudnn/sudnn_eager.h and "
+          "sudnn-eager/lib/libsudnn_eager.so, plus "
+          "sulib/include/sudnn/sudnn_share.h and sulib/lib/libsudnn.so "
+          "(or lib64 equivalents for the libraries). Set SUDNN_EAGER_HOME "
+          "and SULIB_HOME if the components are installed elsewhere, or "
+          "build with -DFLAGOS_BUILD_VENDOR=OFF.")
+    endif()
+    set(SUDNN_EAGER_INCLUDE_DIR "${SUDNN_EAGER_HOME}/include")
+    set(SULIB_INCLUDE_DIR "${SULIB_HOME}/include")
+
     unset(BIREN_BRCC CACHE)
     find_program(BIREN_BRCC NAMES brcc HINTS "${SUPA_HOME}/../brcc/bin" REQUIRED)
     message(STATUS "Biren suBLAS SDK path: ${SUBLAS_HOME}")
     message(STATUS "Biren suBLAS library: ${SUBLAS_LIB}")
     get_filename_component(_biren_sublas_libdir "${SUBLAS_LIB}" DIRECTORY)
-    list(APPEND CMAKE_INSTALL_RPATH "${_biren_sublas_libdir}")
-    list(APPEND FLAGOS_VENDOR_RPATH_DIRS "${_biren_sublas_libdir}")
+    get_filename_component(_biren_sudnn_eager_libdir "${SUDNN_EAGER_LIB}" DIRECTORY)
+    get_filename_component(_biren_sulib_libdir "${SULIB_LIB}" DIRECTORY)
+    get_filename_component(_biren_brcc_bin "${BIREN_BRCC}" DIRECTORY)
+    # suDNN loads libBirenAs.so.1 from the compiler installation.
+    unset(BIREN_AS_LIB CACHE)
+    find_library(BIREN_AS_LIB NAMES BirenAs libBirenAs.so.1
+        PATHS "${_biren_brcc_bin}/../lib" "${_biren_brcc_bin}/../lib64" NO_DEFAULT_PATH REQUIRED)
+    get_filename_component(_biren_brcc_libdir "${BIREN_AS_LIB}" DIRECTORY)
+    list(APPEND FLAGOS_VENDOR_RPATH_DIRS "${_biren_sublas_libdir}"
+        "${_biren_sudnn_eager_libdir}" "${_biren_sulib_libdir}" "${_biren_brcc_libdir}")
+    list(APPEND CMAKE_INSTALL_RPATH "${_biren_sublas_libdir}"
+        "${_biren_sudnn_eager_libdir}" "${_biren_sulib_libdir}" "${_biren_brcc_libdir}")
   endif()
   # Keep Torch's CMake package from probing for an NVIDIA toolkit.
   add_library(torch::cudart INTERFACE IMPORTED)

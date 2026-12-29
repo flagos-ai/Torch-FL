@@ -83,3 +83,24 @@ m.impl("neg", [](const at::Tensor& self) {
             &at::native::flagos::cpu_fallback, at::_ops::neg>::call(self);
       }, self);
 });
+m.impl("sigmoid", [](const at::Tensor& self) {
+  return at::native::flagos::sigmoid_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& self) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::sigmoid>::call(self);
+      }, self);
+});
+m.impl("silu", [](const at::Tensor& self) {
+  return at::native::flagos::silu_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& self) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::silu>::call(self);
+      }, self);
+});
+m.impl("tanh", [](const at::Tensor& self) {
+  return at::native::flagos::tanh_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& self) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::tanh>::call(self);
+      }, self);
+});

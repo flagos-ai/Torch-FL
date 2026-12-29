@@ -1741,3 +1741,22 @@ def test_attention_feed_forward_block():
     assert actual.dtype == torch.float32
     assert actual.shape == expected.shape
     torch.testing.assert_close(actual.cpu(), expected, rtol=3e-5, atol=3e-5)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "operation", [torch.sigmoid, torch.tanh, F.silu], ids=["sigmoid", "tanh", "silu"]
+)
+def test_activation_functions_match_cpu(operation):
+    host = torch.tensor(
+        [[-8.0, -2.5, -0.125, -0.0], [0.0, 0.125, 2.5, 8.0]], dtype=torch.float32
+    )
+    source = host.to("flagos:0")
+    expected = operation(host)
+    actual = operation(source)
+
+    assert actual.device == source.device
+    assert actual.dtype == expected.dtype == host.dtype
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(source.cpu(), host, rtol=0, atol=0)

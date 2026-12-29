@@ -1297,3 +1297,38 @@ def test_native_layer_norm_matches_cpu(
         torch.testing.assert_close(
             result.cpu(), reference, rtol=rtol, atol=atol, equal_nan=True
         )
+
+
+_ACTIVATION_ROUTES = [
+    pytest.param("sigmoid", torch.sigmoid, id="sigmoid"),
+    pytest.param("tanh", torch.tanh, id="tanh"),
+    pytest.param("silu", F.silu, id="silu"),
+]
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("name,activation", _ACTIVATION_ROUTES)
+@pytest.mark.parametrize("layout", ["transposed", "sliced", "empty"])
+def test_activation_preserves_values_and_input(
+    require_ops, dtype, route, name, activation, layout
+):
+    require_ops(route, name)
+    cpu = values((2, 6, 9), dtype) * 8
+    source = cpu.to(DEVICE)
+    if layout == "transposed":
+        cpu, source = cpu.transpose(0, 1), source.transpose(0, 1)
+    elif layout == "sliced":
+        cpu, source = cpu[:, 1::2, ::2], source[:, 1::2, ::2]
+    else:
+        cpu, source = cpu[:, :0], source[:, :0]
+    if layout != "empty":
+        assert not source.is_contiguous()
+    expected = activation(cpu)
+    actual = activation(source)
+
+    assert actual.device == DEVICE
+    assert actual.dtype == expected.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+    assert_exact(source, cpu)

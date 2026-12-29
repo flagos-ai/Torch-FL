@@ -4007,7 +4007,7 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-# Device casts let these floating-point overloads compute in FP32.
+# Device casts promote Half to Float. Sigmoid and tanh also accept BFloat16 directly.
 BIREN_DTYPES = {
     "_softmax": "Float,Half,BFloat16",
     "add.Tensor": "Float,Half,BFloat16",
@@ -4018,6 +4018,9 @@ BIREN_DTYPES = {
     "mul.Tensor": "Float,Half,BFloat16",
     "native_layer_norm": "Float,Half,BFloat16",
     "neg": "Float,Half,BFloat16",
+    "sigmoid": "Float,Half,BFloat16",
+    "silu": "Float,Half,BFloat16",
+    "tanh": "Float,Half,BFloat16",
 }
 
 
