@@ -32,10 +32,8 @@
 #include <cstdint>
 #include <optional>
 #include "device_boxing.h"
-#if defined(FLAGOS_NATIVE_HOSTS) && ( \
-    defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
-    defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR) || \
-    (defined(USE_MACA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)))
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS) || (defined(FLAGOS_NATIVE_HOSTS) && \
+    (defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR)))
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
 #endif
@@ -242,7 +240,9 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
       ((src_type == at::kFloat && dst_type == at::kDouble) ||
        (src_type == at::kDouble && dst_type == at::kFloat));
   if (!src.sizes().equals(dst.sizes())) return false;
-  if (!scale_cast &&
+  // Rotary embeddings cast the position vector before device multiplication.
+  const bool position_cast = src_type == at::kLong && dst_type == at::kFloat;
+  if (!scale_cast && !position_cast &&
       ((src_type != at::kFloat && src_type != at::kHalf && src_type != at::kBFloat16) ||
        (dst_type != at::kFloat && dst_type != at::kHalf && dst_type != at::kBFloat16))) return false;
 #endif
@@ -366,7 +366,9 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
 }
 
 at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
-#if defined(FLAGOS_GEMS_DEVICE_COPY) && defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(FLAGOS_GEMS_DEVICE_COPY) && ( \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)) || \
+    (defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)))
   if (tensors.size() != 2) return {};
   auto input = tensors.begin();
   const auto& first = *input++;
@@ -375,8 +377,15 @@ at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
   if (rank == 0 || rank != second.dim() || dim < -rank || dim >= rank ||
       !first.is_privateuseone() || first.device() != second.device() ||
       first.scalar_type() != second.scalar_type() ||
-      !GemsCopyType(first.scalar_type()) ||
-      (first.is_contiguous() && second.is_contiguous())) {
+      !GemsCopyType(first.scalar_type())) {
+    return {};
+  }
+#if defined(FLAGOS_ACCEL_METAX)
+  if (first.scalar_type() != at::kFloat && first.scalar_type() != at::kHalf &&
+      first.scalar_type() != at::kBFloat16) {
+#else
+  if (first.is_contiguous() && second.is_contiguous()) {
+#endif
     return {};
   }
   for (const auto* tensor : {&first, &second}) {
@@ -576,6 +585,10 @@ class BlockingCopyGuard {
   // for a D2H or D2D copy (the buffer being read), the destination for an H2D
   // one. It must outlive the guard, which is to say the whole copy.
   explicit BlockingCopyGuard(const at::Tensor& on_device) {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS) && (defined(USE_MACA) || defined(USE_DCU))
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during CUDA Graph capture");
+#endif
 #if defined(USE_ASCEND)
     TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
                 "Blocking copies are unavailable during ACLGraph capture");
@@ -900,7 +913,7 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   if (nbytes == 0) return;
 #if defined(USE_ASCEND)
   if (ascend::TryAsyncContiguousCopy(dst, src, nbytes)) return;
-#elif defined(USE_MACA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#elif (defined(USE_MACA) || !defined(FLAGOS_NATIVE_HOSTS)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (c10::flagos::cuda_graph_capture_active() &&
       TryAsyncContiguousCopy(dst, src, nbytes)) return;
 #elif defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
@@ -1619,6 +1632,14 @@ at::Tensor _to_copy(
       if (memory_format == c10::MemoryFormat::Preserve && src_contig.is_cpu() &&
           non_blocking && TryAsyncPinnedCopy(result, src_contig, nbytes, MemcpyHostToDevice)) {
         return result;
+      }
+#endif
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS) && (defined(USE_MACA) || defined(USE_DCU))
+      // Encode a CPU scalar as a kernel argument. A captured H2D memcpy
+      // would keep a pointer to a temporary host tensor after it is freed.
+      if (src.is_cpu() && src_contig.dim() == 0 &&
+          c10::flagos::cuda_graph_capture_active()) {
+        return result.fill_(src_contig.item());
       }
 #endif
       BlockingCopyGuard barrier(result);

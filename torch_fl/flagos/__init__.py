@@ -25,6 +25,7 @@ from ..compat import triton as _triton_compat
 from . import _streams
 from ._acl_graph import ACLGraph
 from ._cuda_graph import CUDAGraph
+from ._cuda_graph import graph
 from . import meta  # noqa: F401
 from ._cuda_graph import is_current_stream_capturing
 from ._streams import get_raw_stream
@@ -1001,6 +1002,7 @@ __all__ = [
     "Stream",
     "Event",
     "CUDAGraph",
+    "graph",
     "ACLGraph",
     "current_stream",
     "set_stream",

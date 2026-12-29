@@ -181,7 +181,9 @@ struct NativeCudaGraph::State {
   }
 };
 
-NativeCudaGraph::NativeCudaGraph() : state_(std::make_unique<State>()) {
+NativeCudaGraph::NativeCudaGraph() : NativeCudaGraph(false) {}
+
+NativeCudaGraph::NativeCudaGraph(bool global) : state_(std::make_unique<State>()) {
   auto& state = *state_;
   TORCH_CHECK(!capturing_graph, "Nested Torch-FL CUDA Graph capture is unsupported");
   TORCH_CHECK(CachingDeviceAllocator::is_enabled(),
@@ -191,7 +193,9 @@ NativeCudaGraph::NativeCudaGraph() : state_(std::make_unique<State>()) {
   TORCH_CHECK(state.capture_stream !=
                   reinterpret_cast<GRAPH_RUNTIME(Stream_t)>(::GetDefaultStreamForDevice(state.device)),
               "CUDA Graph capture requires a non-default FlagOS stream");
-  check_cuda(GRAPH_RUNTIME(StreamBeginCapture)(state.capture_stream, GRAPH_RUNTIME(StreamCaptureModeThreadLocal)),
+  const auto mode = global ? GRAPH_RUNTIME(StreamCaptureModeGlobal)
+                           : GRAPH_RUNTIME(StreamCaptureModeThreadLocal);
+  check_cuda(GRAPH_RUNTIME(StreamBeginCapture)(state.capture_stream, mode),
              "Failed to begin CUDA Graph capture");
   state.capturing = true;
   capturing_graph = true;

@@ -97,9 +97,9 @@ On Hygon and other builds with native stream ownership,
 default stream. Calling it inside a side-stream context leaves the current
 stream unchanged. The handle supports `Tensor.record_stream`.
 
-CPU-only PyTorch builds with NVIDIA, T-Head, or Hygon Native Host
-expose `torch.flagos.CUDAGraph`. Hygon records a HIPGraph through the
-DTK runtime. Run any lazy initialization before capture and keep
+With CPU-only PyTorch, Hygon and MetaX expose `torch.flagos.CUDAGraph`
+on ordinary and Native Host wheels. NVIDIA and T-Head require Native Host.
+Hygon records a HIPGraph through DTK and MetaX uses MACA. Run any lazy initialization before capture and keep
 the graph's input tensors alive at their original addresses. Capture runs on
 the current non-default FlagOS stream. Replay enqueues work on the current
 stream of the capture device.
@@ -128,6 +128,30 @@ inputs and outputs explicitly, and read the captured outputs after replay.
 Serialize host calls to each graph. Captured allocations use a private pool
 that is retained through executable teardown. Warm every Native Host
 pointwise specialization before capturing it.
+
+On Hygon and MetaX, Torch-FL also supplies the CUDA graph context
+manager when PyTorch only provides placeholder bindings. The default
+capture mode is global. Each graph owns its pool and uses a side stream.
+
+```python
+import torch
+import torch_fl
+
+x = torch.ones((16, 16), device="flagos:0")
+x @ x  # Warm up before recording.
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g):
+    y = x @ x
+x.fill_(2)
+g.replay()
+g.reset()
+torch.testing.assert_close(y.cpu(), torch.full((16, 16), 64.0))
+```
+
+Keep host reads such as `.item()`, `.cpu()` and `torch.equal` outside
+capture. A replay cannot update a Python scalar. Data-dependent output
+sizes such as those from `nonzero` also require synchronization. The
+context supports `global` and `thread_local` modes and rejects shared pools.
 
 ### C++ CUDA Graphs
 

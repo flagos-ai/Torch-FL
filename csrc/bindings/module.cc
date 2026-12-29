@@ -1459,6 +1459,25 @@ PyObject* _is_current_cuda_stream_capturing(PyObject*, PyObject*) {
   END_HANDLE_TH_ERRORS
 }
 
+PyObject* _begin_cuda_graph(PyObject*, PyObject* global) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(PyBool_Check(global), "Expected a boolean graph capture mode");
+  auto graph = std::make_unique<c10::flagos::NativeCudaGraph>(global == Py_True);
+  auto* capsule = PyCapsule_New(graph.get(), kCudaGraphCapsule, destroyCudaGraph);
+  if (capsule) graph.release();
+  return capsule;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _end_cuda_graph(PyObject*, PyObject* capsule) {
+  HANDLE_TH_ERRORS
+  auto* graph = getCudaGraph(capsule);
+  if (!graph) return nullptr;
+  graph->end_capture();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 PyObject* _capture_cuda_graph(PyObject*, PyObject* operation) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(PyCallable_Check(operation), "CUDA Graph capture expects a callable");
@@ -1811,6 +1830,8 @@ static PyMethodDef methods[] = {
 #endif
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
     {"_is_current_cuda_stream_capturing", _is_current_cuda_stream_capturing, METH_NOARGS, nullptr},
+    {"_begin_cuda_graph", _begin_cuda_graph, METH_O, nullptr},
+    {"_end_cuda_graph", _end_cuda_graph, METH_O, nullptr},
     {"_capture_cuda_graph", _capture_cuda_graph, METH_O, nullptr},
     {"_replay_cuda_graph", _replay_cuda_graph, METH_O, nullptr},
     {"_reset_cuda_graph", _reset_cuda_graph, METH_O, nullptr},
