@@ -1584,7 +1584,7 @@ def gen_flaggems_python_kernel(
     the result to the category's return convention:
       functional_pure -> UnboxToFlagos(result); return result;
       source_call     -> return the original result without adaptation;
-      inplace         -> self.copy_(result); return self;  (or void)
+      inplace         -> copy back a distinct result; return self (or void)
       tuple_return    -> GenericTuple(...); unbox each; return make_tuple(...)
       out_variant     -> Generic/GenericTuple over NON-out args; out_i.copy_(res_i)
     """
@@ -1858,6 +1858,24 @@ def gen_flaggems_python_kernel(
             prelude += (
                 "#if defined(USE_DCU)\n"
                 f"  if (self.scalar_type() == at::kDouble && {condition}) {{\n"
+                "    if (!self.numel()) return self;\n"
+                "    // A constant fill writes each expanded address only once.\n"
+                "    // Preserve the storage offset and any nonzero slice strides.\n"
+                "    if (!self.is_non_overlapping_and_dense()) {\n"
+                "      auto sizes = self.sizes().vec();\n"
+                "      bool expanded = false;\n"
+                "      for (int64_t d = 0; d < self.dim(); ++d) {\n"
+                "        if (self.stride(d) == 0 && sizes[d] > 1) {\n"
+                "          sizes[d] = 1;\n"
+                "          expanded = true;\n"
+                "        }\n"
+                "      }\n"
+                "      if (expanded) {\n"
+                f"        auto source = {source};\n"
+                "        self.as_strided(sizes, self.strides()).copy_(source.to(self.device()));\n"
+                "        return self;\n"
+                "      }\n"
+                "    }\n"
                 "#if defined(FLAGOS_NATIVE_HOSTS)\n"
                 "    // The typed fill host requires a dense output. The native copy\n"
                 "    // broadcasts a device scalar into a strided destination.\n"
@@ -1874,7 +1892,15 @@ def gen_flaggems_python_kernel(
             )
         if op in ("cumsum", "cumsum.out"):
             destination = ""
-            call = '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});\n'
+            call = (
+                "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+                "    auto result = at::empty(self.sizes(), self.options());\n"
+                "    hygon::ScanVector(self, result);\n"
+                "    return result;\n"
+                "#else\n"
+                '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});\n'
+                "#endif\n"
+            )
             if op == "cumsum.out":
                 destination = (
                     " &&\n"
@@ -1883,6 +1909,12 @@ def gen_flaggems_python_kernel(
                 )
                 call = (
                     "    at::assert_no_partial_overlap(out, self);\n"
+                    "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+                    "    if (out.data_ptr() != self.data_ptr()) {\n"
+                    "      hygon::ScanVector(self, out);\n"
+                    "      return out;\n"
+                    "    }\n"
+                    "#endif\n"
                     '    CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self, out});\n'
                     "    return out;\n"
                 )
@@ -1903,7 +1935,11 @@ def gen_flaggems_python_kernel(
                 "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&\n"
                 "      self.numel() <= 1024 * 1024) {\n"
+                "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+                "    return hygon::NonzeroVector(self);\n"
+                "#else\n"
                 '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});\n'
+                "#endif\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -2833,7 +2869,10 @@ def gen_flaggems_python_kernel(
             f'CallPythonOp_RandomInplace("{gems_func}", {pos_init})',
             [(n, n) for n in pos_names],
         )
-        body = f"  auto result = {call};\n  {self_name}.copy_(result);{ret_line}"
+        body = (
+            f"  auto result = {call};\n"
+            f"  if (!result.is_same({self_name})) {self_name}.copy_(result);{ret_line}"
+        )
         prelude = ""
         if op == "uniform_":
             prelude = (
@@ -3183,6 +3222,11 @@ def gen_flaggems_python_kernel(
     if op == "repeat_interleave.Tensor":
         layout_prelude += (
             "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+            "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+            "  if (repeats.scalar_type() == at::kLong && repeats.dim() == 1 && repeats.is_contiguous() && !repeats.is_neg() &&\n"
+            "      repeats.numel() <= std::numeric_limits<int>::max())\n"
+            "    return hygon::RepeatVector(repeats, output_size);\n"
+            "#endif\n"
             '  auto expanded = CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave", {repeats, output_size});\n'
             '  TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");\n'
             "  return expanded;\n"
@@ -3444,7 +3488,8 @@ def gen_flaggems_python_kernel(
     elif category == "inplace":
         self_name = passed_names[0]
         ret_line = "" if ret_type == "void" else f"\n  return {self_name};"
-        copy_back = f"{self_name}.copy_(result);"
+        # A provider can return the mutated tensor or a distinct result.
+        copy_back = f"if (!result.is_same({self_name})) {self_name}.copy_(result);"
         if op == "add_.Tensor":
             layout_prelude += """\
 #if defined(USE_ASCEND)
@@ -3455,8 +3500,6 @@ def gen_flaggems_python_kernel(
   }
 #endif
 """
-            # The published add_ host writes into its out0 tensor and returns it.
-            copy_back = f"if (!result.is_same({self_name})) {copy_back}"
         body = f"  auto result = {gen_call};\n  {copy_back}{ret_line}"
     elif category == "tuple_return":
         n = ret_type.count(",") + 1  # ::std::tuple<a,b> -> 2
@@ -3610,7 +3653,7 @@ def gen_flaggems_python_kernel(
         )
     elif op == "round_":
         body = body.replace(
-            "  round_input.copy_(result);",
+            f"  {copy_back}",
             "  UnboxToFlagos(result);\n"
             "  if (!round_input.is_alias_of(self)) at::native::flagos::_copy_from(result, self, false);\n"
             "  else if (!result.is_same(round_input)) at::native::flagos::_copy_from(result, round_input, false);",

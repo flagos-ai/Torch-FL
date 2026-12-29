@@ -11,6 +11,15 @@ namespace at::native::flagos::hygon {
 
 enum class Reduction { Sum, Min, Max };
 
+int PrefixSum(void* scratch, size_t& bytes, const int64_t* input, int64_t* output,
+              int size, void* stream);
+int SelectIndices(void* scratch, size_t& bytes, const bool* mask, int64_t* output,
+                  int64_t* count, int size, int64_t* length, void* stream);
+
+int ScanRepeats(void* scratch, size_t& bytes, const int64_t* counts, int64_t* prefix,
+                int size, bool known, int64_t expected, int64_t* status, void* stream);
+int ExpandRepeats(const int64_t* prefix, int64_t* output, int size, void* stream);
+
 int SortPairs(void* scratch, size_t& bytes, const int64_t* src, int64_t* values,
               int64_t* indices, int count, bool descending, void* stream);
 

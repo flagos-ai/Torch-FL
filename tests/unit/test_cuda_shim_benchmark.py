@@ -308,6 +308,8 @@ def test_cuda_shim_replaces_cpu_wheel_stream_capture_dummy_even_with_stream_base
     monkeypatch.setattr(
         torch.cuda.graphs, "_cuda_isCurrentStreamCapturing", dummy_capture
     )
+    # The mock models a CPU wheel without the optional Torch-FL graph query.
+    monkeypatch.delattr(torch_fl._C, "_is_current_cuda_stream_capturing", raising=False)
     monkeypatch.setattr(torch._C, "_CudaStreamBase", dummy_stream_base, raising=False)
     monkeypatch.setattr(torch._C, "_CUDAGraph", _Placeholder, raising=False)
     monkeypatch.setattr(

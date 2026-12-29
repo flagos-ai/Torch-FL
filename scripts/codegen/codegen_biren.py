@@ -11,9 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "csrc/aten/backends/biren/generated"
 
 OPS = {
+    "_softmax": ("softmax", None),
+    "add.Tensor": ("binary", None),
+    "mul.Tensor": ("binary", None),
+    "addmm": ("gemm", "sublasSgemm"),
     "neg": ("unary_scale", "sublasSscal"),
     "mm": ("gemm", "sublasSgemm"),
     "bmm": ("gemm", "sublasSgemmStridedBatched"),
+    "gelu": ("gelu", None),
+    "native_layer_norm": ("layer_norm", None),
 }
 
 GEMM = {
@@ -145,6 +151,28 @@ suError_t Cast(void* output, const void* input, int64_t n, bool bf16,
   return suGetLastError();
 }
 
+__global__ void Pointwise(float* out, const float* a, const float* b,
+                          float scalar_a, float scalar_b, float alpha,
+                          bool multiply, int64_t count) {
+  for (int64_t i = block_idx.x * block_dim.x + thread_idx.x; i < count;
+       i += block_dim.x * grid_dim.x) {
+    const float x = a ? a[i] : scalar_a;
+    const float y = b ? b[i] : scalar_b;
+    out[i] = multiply ? x * y : x + alpha * y;
+  }
+}
+
+suError_t Binary(float* out, const float* a, const float* b,
+                 float scalar_a, float scalar_b, float alpha, bool multiply,
+                 int64_t count, suStream_t stream) {
+  if (count == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = count > 4096 * threads ? 4096 : (count + threads - 1) / threads;
+  suLaunchKernel(Pointwise, blocks, threads, 0, stream, out, a, b,
+                 scalar_a, scalar_b, alpha, multiply, count);
+  return suGetLastError();
+}
+
 struct Layout {
   int64_t sizes[8];
   int64_t strides[8];
@@ -184,6 +212,174 @@ suError_t GatherDense(void* dst, const void* src, int64_t count, int rank,
   suLaunchKernel(Gather, blocks, threads, 0, stream,
                  static_cast<unsigned char*>(dst),
                  static_cast<const unsigned char*>(src), count, layout);
+  return suGetLastError();
+}
+
+namespace {
+
+__global__ void SoftmaxRows(float* out, const float* input, int64_t rows,
+                            int64_t dim_size, int64_t inner) {
+  const int64_t step = static_cast<int64_t>(block_dim.x) * grid_dim.x;
+  for (int64_t row = static_cast<int64_t>(block_idx.x) * block_dim.x +
+           thread_idx.x; row < rows; row += step) {
+    const int64_t outer_index = row / inner;
+    const int64_t inner_index = row % inner;
+    const int64_t base = (outer_index * dim_size) * inner + inner_index;
+    float max_value = input[base];
+    for (int64_t d = 0; d < dim_size; ++d) {
+      const float value = input[base + d * inner];
+      if (value > max_value) max_value = value;
+    }
+    float sum = 0.0f;
+    float error = 0.0f;
+    for (int64_t d = 0; d < dim_size; ++d) {
+      const float value = expf(input[base + d * inner] - max_value);
+      out[base + d * inner] = value;
+      // Kahan summation retains the small terms after a dominant logit.
+      const float adjusted = value - error;
+      const float next = sum + adjusted;
+      error = (next - sum) - adjusted;
+      sum = next;
+    }
+    const float inv_sum = 1.0f / sum;
+    for (int64_t d = 0; d < dim_size; ++d) {
+      out[base + d * inner] *= inv_sum;
+    }
+  }
+}
+
+__global__ void GeluElements(float* out, const float* input, int64_t count,
+                             bool tanh_mode) {
+  const int64_t step = static_cast<int64_t>(block_dim.x) * grid_dim.x;
+  for (int64_t i = static_cast<int64_t>(block_idx.x) * block_dim.x +
+           thread_idx.x; i < count; i += step) {
+    const float x = input[i];
+    float value;
+    if (tanh_mode) {
+      const float inner =
+          0.7978845608028654f * (x + 0.044715f * (x * x * x));
+      value = 0.5f * x * (1.0f + tanhf(inner));
+    } else {
+      value = 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
+    }
+    out[i] = value;
+  }
+}
+
+struct Moments {
+  int64_t n = 0;
+  float mean = 0.f;
+  float m2 = 0.f;
+
+  __device__ void Add(float x) {
+    const float delta = x - mean;
+    mean = fmaf(delta, 1.f / static_cast<float>(++n), mean);
+    m2 = fmaf(delta, x - mean, m2);
+  }
+
+  __device__ void Merge(const Moments& other) {
+    if (!other.n) return;
+    const float delta = other.mean - mean;
+    const float ratio = static_cast<float>(other.n) / static_cast<float>(n + other.n);
+    m2 = fmaf(delta * static_cast<float>(n), ratio * delta, m2 + other.m2);
+    mean = fmaf(delta, ratio, mean);
+    n += other.n;
+  }
+};
+
+// Match the FP32 reference's eight accumulators and 16-vector chunks.
+// With nearly constant inputs a one-ulp difference in mean is amplified
+// by the reciprocal standard deviation. Fold partial chunks first.
+__device__ Moments RowMoments(const float* input, int64_t cols) {
+  constexpr int lanes = 8;
+  constexpr int chunk = 16;
+  const int64_t vectors = cols / lanes;
+  Moments result;
+  for (int64_t i = vectors * lanes; i < cols; ++i) result.Add(input[i]);
+  for (int lane = 0; lane < lanes && vectors; ++lane) {
+    // Bound scratch space for large normalized dimensions.
+    constexpr int levels = 8;
+    Moments stack[levels];
+    for (int64_t first = 0; first < vectors; first += chunk) {
+      Moments part;
+      for (int j = 0; j < chunk && first + j < vectors; ++j) {
+        part.Add(input[(first + j) * lanes + lane]);
+      }
+      int level = 0;
+      while (level < levels - 1 && stack[level].n) {
+        stack[level].Merge(part);
+        part = stack[level];
+        stack[level++] = Moments{};
+      }
+      stack[level].Merge(part);
+    }
+    for (int i = 1; i < levels; ++i) stack[0].Merge(stack[i]);
+    result.Merge(stack[0]);
+  }
+  return result;
+}
+
+__global__ void LayerNormRows(float* out, float* mean_out, float* rstd_out,
+                              const float* input, const float* weight,
+                              const float* bias, int64_t rows, int64_t cols,
+                              float eps) {
+  const int64_t step = static_cast<int64_t>(block_dim.x) * grid_dim.x;
+  for (int64_t row = static_cast<int64_t>(block_idx.x) * block_dim.x +
+           thread_idx.x; row < rows; row += step) {
+    const auto moments = cols ? RowMoments(input + row * cols, cols) : Moments{};
+    const float mean = moments.mean;
+    const float rstd = cols
+        ? 1.f / sqrtf(moments.m2 / static_cast<float>(cols) + eps)
+        : __builtin_nanf("");
+    mean_out[row] = mean;
+    rstd_out[row] = rstd;
+    for (int64_t c = 0; c < cols; ++c) {
+      const int64_t offset = row * cols + c;
+      float value = (input[offset] - mean) * rstd;
+      if (weight) value *= weight[c];
+      if (bias) value += bias[c];
+      out[offset] = value;
+    }
+  }
+}
+
+}  // namespace
+
+suError_t Softmax(float* out, const float* input, int64_t outer, int64_t inner,
+                  int64_t dim_size, suStream_t stream) {
+  const int64_t rows = outer * inner;
+  if (rows == 0 || dim_size == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = rows > 4096 * threads
+      ? 4096
+      : static_cast<int>((rows + threads - 1) / threads);
+  suLaunchKernel(SoftmaxRows, blocks, threads, 0, stream, out, input, rows,
+                 dim_size, inner);
+  return suGetLastError();
+}
+
+suError_t Gelu(float* out, const float* input, int64_t count, bool tanh_mode,
+               suStream_t stream) {
+  if (count == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = count > 4096 * threads
+      ? 4096
+      : static_cast<int>((count + threads - 1) / threads);
+  suLaunchKernel(GeluElements, blocks, threads, 0, stream, out, input, count,
+                 tanh_mode);
+  return suGetLastError();
+}
+
+suError_t LayerNorm(float* out, float* mean, float* rstd, const float* input,
+                    const float* weight, const float* bias, int64_t rows,
+                    int64_t cols, float eps, suStream_t stream) {
+  if (rows == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = rows > 4096 * threads
+      ? 4096
+      : static_cast<int>((rows + threads - 1) / threads);
+  suLaunchKernel(LayerNormRows, blocks, threads, 0, stream, out, mean, rstd,
+                 input, weight, bias, rows, cols, eps);
   return suGetLastError();
 }
 
@@ -232,6 +428,47 @@ at::Tensor ConvertDense(const at::Tensor& input, at::ScalarType dtype) {
   return output;
 }
 
+suError_t Binary(float* out, const float* a, const float* b,
+                 float scalar_a, float scalar_b, float alpha, bool multiply,
+                 int64_t count, suStream_t stream);
+
+at::Tensor Pointwise(const at::Tensor& a, const at::Tensor& b,
+                     at::ScalarType dtype, float alpha, bool multiply) {
+  const auto& device_tensor = a.is_cpu() ? b : a;
+  c10::DeviceGuard guard(device_tensor.device());
+  const auto sizes = at::infer_size(a.sizes(), b.sizes());
+  auto out = at::empty(sizes, device_tensor.options().dtype(at::kFloat));
+  if (!out.numel()) return ConvertDense(out, dtype);
+  auto dense = [&](const at::Tensor& t) {
+    if (t.is_cpu()) return at::Tensor();
+    if (!multiply && t.dim() == 0 && dtype != at::kFloat &&
+        t.scalar_type() != dtype) {
+      auto rounded = ConvertDense(ConvertDense(t, at::kFloat), dtype);
+      return ConvertDense(rounded.expand(sizes).contiguous(), at::kFloat);
+    }
+    return ConvertDense(t.expand(sizes).contiguous(), at::kFloat);
+  };
+  auto x = dense(a);
+  auto y = dense(b);
+  // Add rounds scalar operands and alpha to the result dtype. Multiplication
+  // keeps the scalar at opmath precision until the final store.
+  auto round_scalar = [&](float value) -> float {
+    if (!multiply && dtype == at::kHalf) return static_cast<at::Half>(value);
+    if (!multiply && dtype == at::kBFloat16) return static_cast<at::BFloat16>(value);
+    return value;
+  };
+  auto scalar = [&](const at::Tensor& t) {
+    return t.is_cpu() ? round_scalar(t.item<float>()) : 0.f;
+  };
+  auto stream = GetCurrentStreamForDevice(device_tensor.get_device());
+  const auto status = Binary(
+      out.data_ptr<float>(), x.defined() ? x.const_data_ptr<float>() : nullptr,
+      y.defined() ? y.const_data_ptr<float>() : nullptr, scalar(a), scalar(b),
+      round_scalar(alpha), multiply, out.numel(), reinterpret_cast<suStream_t>(stream));
+  TORCH_CHECK(status == suSuccess, "Biren pointwise failed: ", suGetErrorString(status));
+  return ConvertDense(out, dtype);
+}
+
 suError_t GatherDense(void* dst, const void* src, int64_t count, int rank,
                       const int64_t* sizes, const int64_t* strides,
                       int width, suStream_t stream);
@@ -273,10 +510,85 @@ bool TryCopy(const at::Tensor& src, const at::Tensor& dst) {
   return true;
 }
 
+suError_t Softmax(float* out, const float* input, int64_t outer, int64_t inner,
+                  int64_t dim_size, suStream_t stream);
+
+suError_t Gelu(float* out, const float* input, int64_t count, bool tanh_mode,
+               suStream_t stream);
+
+suError_t LayerNorm(float* out, float* mean, float* rstd, const float* input,
+                    const float* weight, const float* bias, int64_t rows,
+                    int64_t cols, float eps, suStream_t stream);
+
+at::Tensor LayerNormParam(const at::Tensor& input, const at::Tensor& param) {
+  if (!param.defined()) return {};
+  TORCH_CHECK(param.device() == input.device(),
+              "native_layer_norm: expected parameters on the input device");
+  TORCH_CHECK(param.scalar_type() == input.scalar_type() ||
+                  param.scalar_type() == at::kFloat,
+              "native_layer_norm: parameter dtype must match input or be Float");
+  return ConvertDense(param.contiguous(), at::kFloat);
+}
+
 }  // namespace biren
 """
 
+GEMM_INIT = """\
+  if (m64 == 0 || n64 == 0 || k64 == 0{empty_batch}) {{
+    auto out = at::empty({{{output_shape}}}, options);
+    if (!out.numel()) return out;
+    TORCH_CHECK(
+        ::Memset(out.data_ptr(), 0, out.nbytes()) == Success,
+        "{op}: failed to zero output for k == 0");
+    return out;
+  }}
+  auto out = at::empty({{{output_shape}}}, options.dtype(at::kFloat));
+"""
+
+ADDMM_INIT = """\
+  TORCH_CHECK(bias.device() == self.device(), "addmm: bias must be on the same device");
+  TORCH_CHECK(bias.scalar_type() == self.scalar_type(), "addmm: bias dtype mismatch");
+  const auto expanded = bias.expand({m64, n64});
+  const float alpha = product_scale.toFloat();
+  const float beta = bias_scale.toFloat();
+  if (!m64 || !n64) return at::empty({m64, n64}, options);
+  // beta == 0 must not read NaNs from the bias. Never modify bias storage.
+  auto out = beta == 0.f
+      ? at::empty({m64, n64}, options.dtype(at::kFloat))
+      : (self.scalar_type() == at::kFloat
+          ? expanded.clone(at::MemoryFormat::Contiguous)
+          : biren::ConvertDense(expanded.contiguous(), at::kFloat));
+  if (!k64 || alpha == 0.f) {
+    if (beta == 0.f) {
+      TORCH_CHECK(::Memset(out.data_ptr(), 0, out.nbytes()) == Success,
+                  "addmm: failed to zero output");
+    } else if (beta != 1.f) {
+      auto stream = GetCurrentStreamForDevice(self.get_device());
+      const auto status = biren::Binary(
+          out.data_ptr<float>(), out.const_data_ptr<float>(), nullptr, 0.f,
+          beta, 1.f, true, out.numel(), reinterpret_cast<suStream_t>(stream));
+      TORCH_CHECK(status == suSuccess, "addmm: bias scaling failed");
+    }
+    return biren::ConvertDense(out, self.scalar_type());
+  }
+"""
+
 CATEGORIES = {
+    "binary": """\
+  const auto dtype = at::result_type(self, other);
+  auto eligible = [](const at::Tensor& t) {{
+    return t.is_cpu() ? t.dim() == 0 && !t.is_complex()
+                      : t.is_privateuseone() && biren::Supported(t.scalar_type());
+  }};
+  if (!biren::Supported(dtype) || !eligible(self) || !eligible(other) ||
+      (self.is_cpu() && other.is_cpu())) {{
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::{schema}>::call({args});
+  }}
+  TORCH_CHECK(self.is_cpu() || other.is_cpu() || self.device() == other.device(),
+              "{op}: expected both tensors on the same device");
+{alpha_check}  return biren::Pointwise(self, other, dtype, {alpha}, {multiply});""",
     "unary_scale": """\
   c10::DeviceGuard guard(self.device());
   const auto numel = self.numel();
@@ -317,19 +629,10 @@ CATEGORIES = {
       m64 > INT_MAX || k64 > INT_MAX || n64 > INT_MAX{batch_oversize}) {{
     return at::native::call_fallback_fn<
         &at::native::flagos::cpu_fallback,
-        at::_ops::{op}>::call(self, other);
+        at::_ops::{schema}>::call({args});
   }}
   const auto options = self.options();
-  if (m64 == 0 || n64 == 0 || k64 == 0{empty_batch}) {{
-    auto out = at::empty({{{output_shape}}}, options);
-    if (!out.numel()) return out;
-    TORCH_CHECK(
-        ::Memset(out.data_ptr(), 0, out.nbytes()) == Success,
-        "{op}: failed to zero output for k == 0");
-    return out;
-  }}
-  auto out = at::empty({{{output_shape}}}, options.dtype(at::kFloat));
-  const bool self_t = self.transpose(-2, -1).is_contiguous();
+{initialization}  const bool self_t = self.transpose(-2, -1).is_contiguous();
   const bool other_t = other.transpose(-2, -1).is_contiguous();
   const auto A = biren::ConvertDense(self_t ? self : self.contiguous(), at::kFloat);
   const auto B = biren::ConvertDense(other_t ? other : other.contiguous(), at::kFloat);
@@ -342,13 +645,123 @@ CATEGORIES = {
       static_cast<int>(self_t ? self.size(-2) : self.size(-1));
   const int ldb =
       static_cast<int>(other_t ? other.size(-2) : other.size(-1));
-{batch_strides}  float alpha = 1.0f;
-  float beta = 0.0f;
-  biren::BlasHandle handle(self.get_device());
+{batch_strides}{default_scales}  biren::BlasHandle handle(self.get_device());
   biren::Check(
       {call},
       "{blas}");
   return biren::ConvertDense(out, self.scalar_type());""",
+    "softmax": """\
+  const auto axis = at::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK(
+      !half_to_float || self.scalar_type() == at::kHalf,
+      "Softmax with half_to_float expects self to be Half");
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type())) {{
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::{schema}>::call(self, dim, half_to_float);
+  }}
+  const auto out_dtype = half_to_float ? at::kFloat : self.scalar_type();
+  if (self.numel() == 0) {{
+    return at::empty(self.sizes(), self.options().dtype(out_dtype));
+  }}
+  auto input = biren::ConvertDense(self.contiguous(), at::kFloat);
+  auto out = at::empty(self.sizes(), self.options().dtype(at::kFloat));
+  const int64_t dim_size = self.dim() ? self.size(axis) : 1;
+  const int64_t inner = self.dim() ? c10::multiply_integers(self.sizes().slice(axis + 1)) : 1;
+  const int64_t outer = self.numel() / dim_size / inner;
+  const auto stream = GetCurrentStreamForDevice(self.get_device());
+  const auto status = biren::Softmax(
+      out.data_ptr<float>(), input.const_data_ptr<float>(), outer, inner,
+      dim_size, reinterpret_cast<suStream_t>(stream));
+  TORCH_CHECK(status == suSuccess, "_softmax failed: ", suGetErrorString(status));
+  return biren::ConvertDense(out, out_dtype);""",
+    "gelu": """\
+  TORCH_CHECK(
+      approximate == "none" || approximate == "tanh",
+      "approximate argument must be either none or tanh");
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type())) {{
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::{schema}>::call(self, approximate);
+  }}
+  if (self.numel() == 0) return at::empty(self.sizes(), self.options());
+  auto input = biren::ConvertDense(self.contiguous(), at::kFloat);
+  auto out = at::empty(self.sizes(), self.options().dtype(at::kFloat));
+  const auto stream = GetCurrentStreamForDevice(self.get_device());
+  const auto status = biren::Gelu(
+      out.data_ptr<float>(), input.const_data_ptr<float>(), self.numel(),
+      approximate == "tanh", reinterpret_cast<suStream_t>(stream));
+  TORCH_CHECK(status == suSuccess, "gelu failed: ", suGetErrorString(status));
+  return biren::ConvertDense(out, self.scalar_type());""",
+    "layer_norm": """\
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type())) {{
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::{schema}>::call(
+        self, normalized_shape, weight, bias, eps);
+  }}
+  const auto w = weight.value_or(at::Tensor());
+  const auto b = bias.value_or(at::Tensor());
+  const auto [rows, cols] = at::native::_check_layer_norm_inputs(
+      self, normalized_shape, w, b);
+  TORCH_CHECK(!w.defined() || !b.defined() || w.scalar_type() == b.scalar_type(),
+              "native_layer_norm: weight and bias must have the same dtype");
+  const auto stats_dtype = w.defined() ? w.scalar_type()
+      : (b.defined() ? b.scalar_type() : self.scalar_type());
+  auto stats_shape = self.sizes().vec();
+  std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
+  const auto options = self.options().dtype(at::kFloat);
+  auto out = at::empty(self.sizes(), options);
+  auto mean = at::empty(stats_shape, options);
+  auto rstd = at::empty(stats_shape, options);
+  auto input = biren::ConvertDense(self.contiguous(), at::kFloat);
+  auto weight_float = biren::LayerNormParam(self, w);
+  auto bias_float = biren::LayerNormParam(self, b);
+  if (rows > 0) {{
+    const auto stream = GetCurrentStreamForDevice(self.get_device());
+    const auto status = biren::LayerNorm(
+        out.data_ptr<float>(), mean.data_ptr<float>(),
+        rstd.data_ptr<float>(), input.const_data_ptr<float>(),
+        weight_float.defined() ? weight_float.const_data_ptr<float>() : nullptr,
+        bias_float.defined() ? bias_float.const_data_ptr<float>() : nullptr,
+        rows, cols, static_cast<float>(eps),
+        reinterpret_cast<suStream_t>(stream));
+    TORCH_CHECK(
+        status == suSuccess,
+        "native_layer_norm failed: ", suGetErrorString(status));
+  }}
+  return std::make_tuple(
+      biren::ConvertDense(out, self.scalar_type()),
+      biren::ConvertDense(mean, stats_dtype),
+      biren::ConvertDense(rstd, stats_dtype));""",
+}
+
+# Check before route selection so an unsupported dtype cannot turn an
+# invalid mixed-device call into a successful CPU fallback.
+DEVICE_CHECKS = {
+    "binary": """\
+  TORCH_CHECK(
+      self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
+          (other.is_cpu() && other.dim() == 0),
+      "Expected all tensors to be on the same device, but found ",
+      self.device(), " and ", other.device());
+""",
+    "addmm": """\
+  TORCH_CHECK(
+      self.device() == other.device() && self.device() == bias.device(),
+      "addmm: Expected all tensors to be on the same device, but found ",
+      bias.device(), ", ", self.device(), " and ", other.device());
+""",
+    "layer_norm": """\
+  TORCH_CHECK(
+      (!weight || !weight->defined() || weight->device() == self.device()) &&
+          (!bias || !bias->defined() || bias->device() == self.device()),
+      "native_layer_norm: Expected all tensors to be on the same device as ",
+      "the input (", self.device(), ")");
+""",
 }
 
 
@@ -360,33 +773,74 @@ def render():
         fn_type, dispatcher = schema_to_cpp_name(op)
         stem = fn_type[:-2] if fn_type.endswith("Fn") else fn_type
         impl = f"Biren{stem}"
-        fmt = {"op": op, "blas": blas}
+        schema = op.replace(".", "_")
+        fmt = {"op": op, "blas": blas, "schema": schema}
+        signature = "const at::Tensor& self"
+        args = "self"
+        return_type = "at::Tensor"
+        if category in ("gemm", "binary"):
+            signature += ", const at::Tensor& other"
+            args += ", other"
+        elif category == "softmax":
+            signature += ", int64_t dim, bool half_to_float"
+            args += ", dim, half_to_float"
+        elif category == "gelu":
+            signature += ", c10::string_view approximate"
+            args += ", approximate"
+        elif category == "layer_norm":
+            signature += (
+                ", at::IntArrayRef normalized_shape, "
+                "const std::optional<at::Tensor>& weight, "
+                "const std::optional<at::Tensor>& bias, double eps"
+            )
+            args += ", normalized_shape, weight, bias, eps"
+            return_type = "std::tuple<at::Tensor, at::Tensor, at::Tensor>"
         if category == "gemm":
-            fmt.update(GEMM[op])
-            signature = "const at::Tensor& self, const at::Tensor& other"
-            args = "self, other"
-        else:
-            signature = "const at::Tensor& self"
-            args = "self"
-        body = CATEGORIES[category].format(**fmt)
+            fmt.update(GEMM["mm" if op == "addmm" else op])
+            if op == "addmm":
+                signature = (
+                    "const at::Tensor& bias, "
+                    + signature
+                    + ", const at::Scalar& bias_scale, const at::Scalar& product_scale"
+                )
+                args = "bias, self, other, bias_scale, product_scale"
+                fmt.update(initialization=ADDMM_INIT, default_scales="")
+            else:
+                fmt.update(
+                    initialization=GEMM_INIT.format(**fmt),
+                    default_scales="  float alpha = 1.0f;\n  float beta = 0.0f;\n",
+                )
+        elif category == "binary":
+            if op == "add.Tensor":
+                signature += ", const at::Scalar& alpha"
+                args += ", alpha"
+                fmt.update(
+                    alpha_check="  at::native::alpha_check(dtype, alpha);\n",
+                    alpha="alpha.toFloat()",
+                    multiply="false",
+                )
+            else:
+                fmt.update(alpha_check="", alpha="1.f", multiply="true")
+        body = CATEGORIES[category].format(**fmt, args=args)
         funcs.append(
-            f"at::Tensor {impl}({signature}) {{\n{body}\n}}\n\n"
+            f"{return_type} {impl}({signature}) {{\n{body}\n}}\n\n"
             f"REGISTER_IMPL_TO_DISPATCHER("
             f"{fn_type}, {dispatcher}, Backend::kBiren, {impl});"
         )
         registrations.append(
             f'm.impl("{op}", []({signature}) {{\n'
+            f"{DEVICE_CHECKS.get(op, DEVICE_CHECKS.get(category, ''))}"
             f"  return at::native::flagos::{dispatcher}.DispatchWithFallback(\n"
             f"      []({signature}) {{\n"
             f"        return at::native::call_fallback_fn<\n"
-            f"            &at::native::flagos::cpu_fallback, at::_ops::{op}>::call({args});\n"
+            f"            &at::native::flagos::cpu_fallback, at::_ops::{schema}>::call({args});\n"
             f"      }}, {args});\n"
             "});\n"
         )
 
     op_headers = "".join(
         f"#include <ATen/ops/{op}.h>\n#include <ATen/ops/{op}_ops.h>\n"
-        for op in sorted(OPS)
+        for op in sorted({name.split(".")[0] for name in OPS})
     )
     banner = (
         "// Copyright (c) 2026, BAAI. All rights reserved.\n"
@@ -400,10 +854,18 @@ def render():
         '#include "aten/fallback.h"\n'
         "\n"
         "#include <ATen/ATen.h>\n"
+        "#include <ATen/ExpandUtils.h>\n"
+        "#include <ATen/native/BinaryOps.h>\n"
         "#include <ATen/native/CPUFallback.h>\n"
+        "#include <ATen/native/layer_norm.h>\n"
         f"{op_headers}"
         "#include <c10/core/DeviceGuard.h>\n"
+        "#include <c10/util/accumulate.h>\n"
+        "#include <algorithm>\n"
         "#include <climits>\n"
+        "#include <cstdint>\n"
+        "#include <optional>\n"
+        "#include <tuple>\n"
         "\n"
         "namespace at::native::flagos {\n\n"
         + CAST_HELPERS

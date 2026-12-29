@@ -58,8 +58,14 @@
 #include <c10/core/ScalarType.h>
 #include <c10/util/Optional.h>
 #include "common.h"
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(FLAGOS_NATIVE_HOSTS)
+#define FLAGOS_METAX_DECODE_OPS
+#include <ATen/ops/cat_compositeexplicitautogradnonfunctional_dispatch.h>
+#include <ATen/ops/mean_compositeexplicitautogradnonfunctional_dispatch.h>
+#endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(FLAGOS_NATIVE_HOSTS)
 #define FLAGOS_HYGON_VECTOR_INDEX
+#include <ATen/ops/div_compositeexplicitautogradnonfunctional_dispatch.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/ops/gather_compositeexplicitautogradnonfunctional_dispatch.h>
 #include "route.h"
@@ -1530,7 +1536,43 @@ at::Tensor& DeviceComplexOut(
 }
 #endif
 
+#if defined(FLAGOS_METAX_DECODE_OPS)
+// The ordinary wheel's composite cat and mean call CPU out variants.
+// Reuse the published kernels for the device shapes used by RoPE and RMSNorm.
+at::Tensor MetaXCat(const at::ITensorListRef& inputs, int64_t dim) {
+  auto result = at::native::flagos::TryGemsStridedCat(inputs, dim);
+  if (result.defined()) return result;
+  return at::compositeexplicitautogradnonfunctional::cat(inputs, dim);
+}
+
+at::Tensor MetaXMeanDim(const at::Tensor& input, at::OptionalIntArrayRef dims,
+                        bool keepdim, std::optional<at::ScalarType> dtype) {
+  if (input.scalar_type() == at::kFloat && (!dtype || *dtype == at::kFloat) &&
+      input.is_contiguous() && input.numel() && input.dim() && !input.has_names() &&
+      dims && dims->size() == 1 && (dims->front() == -1 || dims->front() == input.dim() - 1)) {
+    return at::native::flagos::CallPythonOp_Generic(
+        "flag_gems.mean_dim", {input, dims->vec(), keepdim});
+  }
+  return at::compositeexplicitautogradnonfunctional::mean(input, dims, keepdim, dtype);
+}
+#endif
+
 #if defined(FLAGOS_HYGON_VECTOR_INDEX)
+// SparseAdam divides matching dense FP32 row blocks before scattering them.
+// The ordinary wheel leaves the general div.out unclaimed because the HCU
+// kernel cannot lower mixed BF16 and floating scalar operands.
+at::Tensor& HygonDivRows(at::Tensor& self, const at::Tensor& other) {
+  if (self.scalar_type() == at::kFloat && other.scalar_type() == at::kFloat &&
+      self.device() == other.device() && self.dim() == 2 && self.numel() &&
+      self.sizes() == other.sizes() && self.is_contiguous() &&
+      other.is_contiguous() && !self.is_alias_of(other) &&
+      !self.is_neg() && !other.is_neg()) {
+    at::native::flagos::CallPythonOp_Generic("flag_gems.true_divide_", {self, other});
+    return self;
+  }
+  return at::compositeexplicitautogradnonfunctional::div_(self, other);
+}
+
 // The ordinary wheel specializes a single integer index or boolean mask.
 // Mixed-device and multi-axis selection retain the existing fallback policy.
 bool CanIndexVector(const at::Tensor& self, const at::Tensor& index, bool allow_mask = false) {
@@ -1743,7 +1785,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // Hygon's Native Host driver binds the FlagGems launches to the active stream.
   m.impl("equal", WrapperEqual);
 #endif
+#if defined(FLAGOS_METAX_DECODE_OPS)
+  m.impl("cat", MetaXCat);
+  m.impl("mean.dim", MetaXMeanDim);
+#endif
 #if defined(FLAGOS_HYGON_VECTOR_INDEX)
+  m.impl("div_.Tensor", HygonDivRows);
   m.impl("gather", HygonGather);
   m.impl("index.Tensor", HygonIndexTensor);
   m.impl("index_select", HygonIndexSelect);

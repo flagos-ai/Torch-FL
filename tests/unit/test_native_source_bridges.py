@@ -173,6 +173,37 @@ def test_out_adapters_preserve_storage_and_use_configured_functional_routes(func
     assert committed.endswith(source)
 
 
+@pytest.mark.parametrize("op", ["zero_", "abs_", "uniform_"])
+def test_inplace_bridge_only_copies_distinct_results(functions, op):
+    func = functions[op]
+    with codegen.local.parametrize(
+        use_const_ref_for_mutable_tensors=func.use_const_ref_for_mutable_tensors,
+        use_ilistref_for_tensor_lists=not codegen.should_use_arrayref(func),
+    ):
+        _, result, args = codegen.unified_sig(func)
+    fn_type, _ = codegen.schema_to_cpp_name(op)
+    random = op == "uniform_"
+    generated = codegen.gen_flaggems_python_kernel(
+        op,
+        fn_type,
+        result,
+        args,
+        f"flag_gems.{op}",
+        "random_inplace" if random else "inplace",
+        func,
+        [(str(a.type), a.name) for a in func.func.arguments.flat_positional]
+        if random
+        else [],
+        typed=True,
+    )
+    assert "if (!result.is_same(self)) self.copy_(result);" in generated
+    assert generated.count("self.copy_(result)") == 1
+    assert (
+        generated
+        in (ROOT / "csrc/aten/generated/flaggems_python_kernels.cc").read_text()
+    )
+
+
 def test_hcu_floating_square_keeps_the_configured_mul_dispatcher(functions):
     func = functions["pow.Tensor_Scalar"]
     with codegen.local.parametrize(

@@ -84,8 +84,12 @@ def test_cuda_dlpack_storage_and_metadata(native_device):
 @pytest.mark.anyplatform
 def test_cuda_capture_status_and_raw_stream():
     platform = detect_platform()
-    if platform not in {"cuda", "ppu"} or not build_info().native_hosts:
-        with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
+    if platform not in {"dcu", "metax"} and (
+        platform not in {"cuda", "ppu"} or not build_info().native_hosts
+    ):
+        with pytest.raises(
+            NotImplementedError, match="NVIDIA Native Host or T-Head Native Host"
+        ):
             torch.flagos.is_current_stream_capturing()
         return
 

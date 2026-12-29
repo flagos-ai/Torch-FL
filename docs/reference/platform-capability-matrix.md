@@ -27,7 +27,7 @@ when a platform gains or loses one.
 | `iluvatar` | FlagGems-primary + native vendor kernels | `iluvatar` | `iluvatar` (FlagGems register + ixdnn/ixblas native kernels) | — (no dir) | 2045 | yes |
 | `apple` | vendor-native (Metal / MPSGraph) | `apple` | `apple` (MPSGraph-first: 37 native routes) | `apple` (stream/event only) | 2045 | yes |
 | `cambricon` | vendor-native (cnrt runtime; FlagGems-primary, CNNL kernels pending) | `cambricon` | `cambricon` (FlagGems register only; CNNL kernels pending) | `cambricon` | 2045 | no |
-| `biren` | vendor-native (SUPA and suBLAS) | `biren` | `biren` (FP32 suBLAS: `neg`, `mm`, `bmm` only) | — (no dir) | 2045 | no |
+| `biren` | vendor-native (SUPA and suBLAS) | `biren` | `biren` (nine generated functional routes in FP32 with Half, Float and BFloat16 support) | — (no dir) | 2045 | no |
 
 Column notes:
 
@@ -155,8 +155,19 @@ actually selected after checking the SDK.
   `corex4.5.0`. The native kernel cohort is **not yet hardware-revalidated**: the
   ixdnn/ixblas path has a proven end-to-end conv2d result (bit-for-bit vs CPU on
   BI-V150) but the full cohort has not been re-measured.
-- **Biren** (SUPA) uses FP32 suBLAS for `neg`, `mm`, and `bmm`. FP16 and BF16
-  inputs and outputs use device-side conversion. All other routes are `none`.
+- **Biren** (SUPA) provides nine generated functional routes. `neg`, `mm`, `bmm`
+  and `addmm` use FP32 suBLAS, while `add.Tensor`, `mul.Tensor`, `_softmax`,
+  `gelu` and `native_layer_norm` use generated SUPA kernels. Half and BFloat16
+  inputs and outputs are converted to and from FP32 on the device. Float uses
+  FP32 directly. These kernels compute in FP32 and imply nothing about hardware
+  limits, and the routes run on the current SUPA stream. Only the functional
+  out-of-place overloads are generated routes. Direct `out=` forms and
+  `native_batch_norm` are not accelerated. The backward kernels for `_softmax`,
+  `gelu` and `native_layer_norm` are not generated routes either. Other dtypes
+  and unregistered operations can fall back to the CPU. In `addmm`, alpha
+  scales the product and beta scales the broadcast bias in FP32 before the
+  output conversion. The extension is experimental, and all other routes are
+  `none`.
 - **CI covers 10 of 14**: TsingMicro, BPU, Cambricon and Biren have no
   `.github/configs/` entry. Cambricon's platform is complete and builds, but no
   runner carries its hardware yet, so the lane is retired and `pypi_lane` is

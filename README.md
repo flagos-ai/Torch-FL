@@ -41,7 +41,7 @@ See the [device selection and synchronization examples](docs/getting-started/qui
 | Task | Platform | How to get started |
 |---|---|---|
 | Capture and replay deterministic inference | Huawei Ascend | Record a forward pass on a dedicated stream with [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend). |
-| Capture and replay GPU operations | NVIDIA, T-Head PPU and Hygon DCU Native Host builds | Use [`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) with CPU-only PyTorch. Hygon records a HIPGraph through DTK. |
+| Capture and replay GPU operations | Hygon and MetaX wheels, NVIDIA and T-Head PPU Native Host builds | Use [`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) with CPU-only PyTorch. Hygon records a HIPGraph through DTK. |
 | Reuse projection weights and apply positional embeddings | Huawei Ascend | Try [packed BF16 projections](docs/vendors/ascend/installation.md#packed-bf16-projection) and [rotary position embeddings](docs/vendors/ascend/installation.md#rotary-position-embedding). |
 
 ## Capabilities
@@ -70,7 +70,7 @@ See the [Compatibility Matrix](docs/reference/compatibility.md) for support and 
 | Iluvatar BI-V150 | FlagGems with native CoreX kernels | Eager | **Experimental** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
 | Cambricon MLU | FlagGems with native CNNL kernels | Validation results pending | **Experimental** | — |
 | Apple Silicon (MPS) | Metal / MPSGraph | Selected eager operators | **Experimental** | [MPS](docs/vendors/mps/installation.md) |
-| Biren | SUPA and suBLAS | `neg`, `mm` and `bmm` with FP32 computation | **Experimental** | [Biren](docs/vendors/biren/installation.md) |
+| Biren | SUPA and suBLAS | `neg`, `mm`, `bmm`, `addmm`, `add.Tensor`, `mul.Tensor`, `_softmax`, `gelu` and `native_layer_norm`, functional only in FP32 for Half, Float and BFloat16, with CPU fallback for unrouted ops | **Experimental** | [Biren](docs/vendors/biren/installation.md) |
 
 **Status definitions:**
 
