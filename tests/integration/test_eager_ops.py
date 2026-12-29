@@ -1166,14 +1166,21 @@ def test_addmm_scaled_bias(require_ops, dtype, route, k, beta):
 
 @pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
 @pytest.mark.parametrize("op", ["add", "mul"])
-def test_pointwise_broadcast_and_host_scalar(require_ops, dtype, route, op):
+def test_pointwise_broadcast_and_host_scalar(routes, require_ops, dtype, route, op):
     require_ops(route, op + ".Tensor")
     cpu = values((7, 5), dtype).t()
     column = values((5, 1), dtype)
     x = cpu.to(DEVICE)
     apply = getattr(torch, op)
     assert_exact(apply(x, column.to(DEVICE)), apply(cpu, column))
-    assert_exact(apply(x, 0.25), apply(cpu, 0.25))
+    # A Python number can select the wrapped Tensor path even when the wheel
+    # provides a separate Scalar kernel. Exercise the declared overload.
+    scalar = (
+        getattr(torch.ops.aten, op).Scalar
+        if routes(route).get(op + ".Scalar", "none") != "none"
+        else apply
+    )
+    assert_exact(scalar(x, 0.25), scalar(cpu, 0.25))
     assert_exact(x, cpu)
 
 
