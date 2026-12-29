@@ -189,7 +189,8 @@ def test_record_stream_covers_later_consumer_work(release_stream_first):
         # The consumer reads the source after both registrations.
         for _ in range(4):
             weight = torch.mm(weight, weight)
-        result = torch.mm(source, weight)
+        # Keep the consumer busy, but check the copy without matmul roundoff.
+        result = source.clone()
         done.record(consumer)
 
     if release_stream_first:
