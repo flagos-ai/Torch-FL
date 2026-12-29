@@ -32,12 +32,15 @@ python -m pip install --no-deps "$wheel_dir"/torch_fl-*.whl
 ## Verify the installed wheel
 
 Start Python outside the source checkout. Set `FLAGOS_LOG=dispatch,fallback`
-before starting Python to inspect operator selection.
+before starting Python to inspect operator selection. The probes enable strict
+routes before the first check and disable them after the last.
 
 ```python
 import torch
+import torch.nn.functional
 import torch_fl
 
+torch.ops.flagos.strict_host_routes(True)
 x = torch.tensor([[1., -2.], [3., 4.]], dtype=torch.float16)
 a = x.to("flagos:0")
 torch.testing.assert_close(a.cpu(), x)
@@ -47,9 +50,21 @@ torch.testing.assert_close(torch.bmm(a[None], a[None]).cpu(), torch.bmm(x[None],
 torch.testing.assert_close(torch.addmm(a, a, a).cpu(), torch.addmm(x, x, x))
 torch.testing.assert_close(torch.add(a, a).cpu(), torch.add(x, x))
 torch.testing.assert_close(torch.mul(a, a).cpu(), torch.mul(x, x))
+y = torch.tensor([[1., -2., 0.5], [3., 4., -1.]], dtype=torch.float32)
+b = y.to("flagos:0")
+torch.testing.assert_close(
+    torch.softmax(b, dim=-1).cpu(), torch.softmax(y, dim=-1),
+    rtol=3e-5, atol=3e-5)
+torch.testing.assert_close(
+    torch.nn.functional.gelu(b).cpu(), torch.nn.functional.gelu(y),
+    rtol=3e-5, atol=3e-5)
+torch.testing.assert_close(
+    torch.layer_norm(b, (3,)).cpu(), torch.layer_norm(y, (3,)),
+    rtol=3e-5, atol=3e-5)
+torch.ops.flagos.strict_host_routes(False)
 ```
 
-These checks use the functional overloads. `out=` forms are not generated routes.
+These checks use the functional overloads.
 
 ## Streams
 
@@ -60,13 +75,16 @@ directly with the C API remain caller-owned and require `StreamDestroy`.
 
 ## Operator paths
 
-The generator provides six functional (out-of-place) routes. They are `neg`,
-`mm`, `bmm`, `addmm`, `add.Tensor` and `mul.Tensor`. It maps `neg` to `sublasSscal`,
-`mm` to `sublasSgemm` and `bmm` to `sublasSgemmStridedBatched`. The wrappers
-allocate fresh output tensors and bind the suBLAS handle to the current SUPA
-stream. The matrix routines swap row-major operands and use transpose flags
-for dense transposed inputs. suBLAS receives FP32 pointers and needs no
-caller-managed workspace.
+The generator provides nine functional (out-of-place) routes. They are `neg`,
+`mm`, `bmm`, `addmm`, `add.Tensor`, `mul.Tensor`, `_softmax`, `gelu` and
+`native_layer_norm`. It maps `neg` to `sublasSscal`, `mm` to `sublasSgemm` and
+`bmm` to `sublasSgemmStridedBatched`. The suBLAS wrappers allocate fresh output
+tensors and bind the suBLAS handle to the current SUPA stream. The matrix
+routines swap row-major operands and use transpose flags for dense transposed
+inputs. suBLAS receives FP32 pointers and needs no caller-managed workspace.
+The `_softmax`, `gelu` and `native_layer_norm` routes use generated SUPA
+kernels on the current SUPA stream. They back the functional `torch.softmax`,
+`torch.nn.functional.gelu` and `torch.layer_norm` calls.
 
 Half, BFloat16 and Float inputs are supported. FP16 and BF16 inputs are
 converted to FP32 on the device and the result is converted back to the input
@@ -74,11 +92,13 @@ dtype on the same stream. These kernels compute in FP32, with no implication
 about hardware limits. Float inputs compute in FP32. For `addmm`, alpha is
 applied to the product and beta to the broadcast bias in FP32 before
 conversion to the input dtype. These operations use extra device memory for
-the FP32 tensors. The routes cover the functional overloads only. `out=` forms
-are not generated routes and can fall back to the CPU. Other dtypes and
-unregistered numerical operations can also fall back to the CPU. These routes
-are experimental. The Biren build has no FlagGems, Native Host, or distributed
-backend.
+the FP32 tensors. The routes cover the functional overloads only. Direct
+`out=` forms and `native_batch_norm` are not generated routes. The backward
+kernels `_softmax_backward_data`, `gelu_backward` and
+`native_layer_norm_backward` are also not generated. These cases can fall back
+to the CPU, as can other dtypes and unregistered numerical operations. These
+routes are experimental. The Biren build has no FlagGems, Native Host, or
+distributed backend.
 
 After changing the templates, run `python scripts/codegen/codegen_biren.py`
 followed by `python scripts/codegen/gen_vendor_confs.py`. Run both again

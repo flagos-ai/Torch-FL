@@ -755,9 +755,11 @@ def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
     (its VENDORS row names the empty slot), and register.cc includes only its
     FlagGems .inc, so registration skips every op FlagGems does not cover and
     `none` does fall back to cpu_fallback. biren is a native-kernel vendor: its
-    generated registration claims only the FP32 suBLAS kernels `neg`, `mm` and
-    `bmm`, so it belongs in VENDORS and its generated conf leaves every other op
-    on `none`.
+    generated registration claims only the floating-point kernels in
+    BIREN_DTYPES -- the suBLAS GEMM/unary ops (`addmm`, `bmm`, `mm`, `neg`),
+    pointwise `add.Tensor`/`mul.Tensor`, and the Transformer forward ops
+    (`_softmax`, `gelu`, `native_layer_norm`) -- so it belongs in VENDORS and
+    its generated conf leaves every other op on `none`.
     """
     assert set(g.VENDORS) == {
         "mthreads",
@@ -789,7 +791,17 @@ def test_biren_native_conf_routes_only_measured_dtypes():
     assert "biren" in g.VENDORS
     assert "biren" not in g.FLAGGEMS_PYTHON_PLATFORMS
     assert "biren" not in g.FLAGGEMS_CPP_PLATFORMS
-    native = {"neg", "mm", "bmm", "addmm", "add.Tensor", "mul.Tensor"}
+    native = {
+        "_softmax",
+        "add.Tensor",
+        "addmm",
+        "bmm",
+        "gelu",
+        "mm",
+        "mul.Tensor",
+        "native_layer_norm",
+        "neg",
+    }
     assert g.vendor_native_ops("biren") == native
     assert g.vendor_registered_ops("biren") == native
     _, routes, _ = g.build_all(CONF_DIR)["biren"]

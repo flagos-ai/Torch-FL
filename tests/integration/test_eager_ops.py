@@ -1131,3 +1131,96 @@ def test_pointwise_broadcast_and_host_scalar(require_ops, dtype, route, op):
     assert_exact(apply(x, column.to(DEVICE)), apply(cpu, column))
     assert_exact(apply(x, 0.25), apply(cpu, 0.25))
     assert_exact(x, cpu)
+
+
+_FORWARD_TOLERANCES = {
+    FP32: (2e-5, 3e-6),
+    torch.float16: (2e-3, 1e-3),
+    BF16: (1.6e-2, 3e-3),
+}
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("dim", [0, 1, -1])
+@pytest.mark.parametrize("strided", [False, True])
+def test_softmax_forward_matches_cpu(require_ops, dtype, route, dim, strided):
+    require_ops(route, "_softmax")
+    cpu = values((2, 3, 4, 5), dtype)
+    if strided:
+        cpu = cpu.transpose(1, 2)
+    expected = F.softmax(cpu, dim=dim)
+    actual = F.softmax(cpu.to(DEVICE), dim=dim)
+    assert actual.device == DEVICE
+    assert actual.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=rtol, atol=atol, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+@pytest.mark.parametrize("strided", [False, True])
+def test_gelu_forward_matches_cpu(require_ops, dtype, route, approximate, strided):
+    require_ops(route, "gelu")
+    cpu = values((7, 5), dtype)
+    if strided:
+        cpu = cpu.t()
+    expected = F.gelu(cpu, approximate=approximate)
+    actual = F.gelu(cpu.to(DEVICE), approximate=approximate)
+    assert actual.device == DEVICE
+    assert actual.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=rtol, atol=atol, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize(
+    "shape,normalized_shape,affine,strided",
+    [
+        ((2, 3, 4), (4,), "none", False),
+        ((2, 3, 4), (4,), "weight", True),
+        ((2, 3, 4), (4,), "bias", True),
+        ((2, 3, 4), (3, 4), "both", False),
+        ((2, 3, 4), (3, 4), "both", True),
+    ],
+    ids=[
+        "no-affine",
+        "weight",
+        "bias",
+        "non-last-dims",
+        "non-last-dims-strided",
+    ],
+)
+def test_native_layer_norm_matches_cpu(
+    require_ops, dtype, route, shape, normalized_shape, affine, strided
+):
+    require_ops(route, "native_layer_norm")
+    cpu = values(shape, dtype)
+    if strided:
+        cpu = values((*shape[:-1], shape[-1] * 2), dtype)[..., ::2]
+    weight = (
+        values(normalized_shape, dtype) + 0.75 if affine in {"weight", "both"} else None
+    )
+    bias = (
+        values(normalized_shape, dtype) - 0.25 if affine in {"bias", "both"} else None
+    )
+    expected = torch.native_layer_norm(cpu, normalized_shape, weight, bias, 1e-5)
+    actual = torch.native_layer_norm(
+        cpu.to(DEVICE),
+        normalized_shape,
+        weight.to(DEVICE) if weight is not None else None,
+        bias.to(DEVICE) if bias is not None else None,
+        1e-5,
+    )
+
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.device == DEVICE
+        rtol, atol = _FORWARD_TOLERANCES[reference.dtype]
+        torch.testing.assert_close(
+            result.cpu(), reference, rtol=rtol, atol=atol, equal_nan=True
+        )

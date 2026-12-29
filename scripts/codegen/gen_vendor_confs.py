@@ -4009,11 +4009,14 @@ def render(
 
 # Device casts let these floating-point overloads compute in FP32.
 BIREN_DTYPES = {
+    "_softmax": "Float,Half,BFloat16",
     "add.Tensor": "Float,Half,BFloat16",
     "addmm": "Float,Half,BFloat16",
     "bmm": "Float,Half,BFloat16",
+    "gelu": "Float,Half,BFloat16",
     "mm": "Float,Half,BFloat16",
     "mul.Tensor": "Float,Half,BFloat16",
+    "native_layer_norm": "Float,Half,BFloat16",
     "neg": "Float,Half,BFloat16",
 }
 

@@ -1661,3 +1661,40 @@ def test_round_out_writes_only_to_the_destination_view():
     assert torch.round(device.as_strided((4, 4), (2, 8), 1), out=resized) is resized
     assert resized.device == device.device
     torch.testing.assert_close(resized.cpu(), resized_reference, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_attention_feed_forward_block():
+    generator = torch.Generator().manual_seed(2026)
+    shapes = (
+        (8, 16),
+        (16,),
+        (16, 16),
+        (16, 16),
+        (16, 16),
+        (16, 32),
+        (32,),
+        (32, 16),
+    )
+    inputs = tuple(
+        torch.randint(-8, 9, shape, generator=generator).float() / 32
+        for shape in shapes
+    )
+
+    def forward(x, bias, wq, wk, wv, up, hidden_bias, down):
+        q = torch.addmm(bias, x, wq)
+        k = torch.addmm(bias, x, wk)
+        v = torch.addmm(bias, x, wv)
+        scores = torch.mm(q, k.T) * 0.25
+        context = torch.mm(torch.softmax(scores, dim=-1), v)
+        h = torch.layer_norm(x + context, (16,))
+        z = torch.nn.functional.gelu(torch.addmm(hidden_bias, h, up))
+        return h + torch.addmm(bias, z, down)
+
+    expected = forward(*inputs)
+    actual = forward(*(tensor.to("flagos:0") for tensor in inputs))
+
+    assert actual.device == torch.device("flagos:0")
+    assert actual.dtype == torch.float32
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=3e-5, atol=3e-5)

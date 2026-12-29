@@ -10,20 +10,32 @@
 #include <ATen/ExpandUtils.h>
 #include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
+#include <ATen/native/layer_norm.h>
+#include <ATen/ops/_softmax.h>
+#include <ATen/ops/_softmax_ops.h>
 #include <ATen/ops/add.h>
 #include <ATen/ops/add_ops.h>
 #include <ATen/ops/addmm.h>
 #include <ATen/ops/addmm_ops.h>
 #include <ATen/ops/bmm.h>
 #include <ATen/ops/bmm_ops.h>
+#include <ATen/ops/gelu.h>
+#include <ATen/ops/gelu_ops.h>
 #include <ATen/ops/mm.h>
 #include <ATen/ops/mm_ops.h>
 #include <ATen/ops/mul.h>
 #include <ATen/ops/mul_ops.h>
+#include <ATen/ops/native_layer_norm.h>
+#include <ATen/ops/native_layer_norm_ops.h>
 #include <ATen/ops/neg.h>
 #include <ATen/ops/neg_ops.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/util/accumulate.h>
+#include <algorithm>
 #include <climits>
+#include <cstdint>
+#include <optional>
+#include <tuple>
 
 namespace at::native::flagos {
 
@@ -124,7 +136,57 @@ bool TryCopy(const at::Tensor& src, const at::Tensor& dst) {
   return true;
 }
 
+suError_t Softmax(float* out, const float* input, int64_t outer, int64_t inner,
+                  int64_t dim_size, suStream_t stream);
+
+suError_t Gelu(float* out, const float* input, int64_t count, bool tanh_mode,
+               suStream_t stream);
+
+suError_t LayerNorm(float* out, float* mean, float* rstd, const float* input,
+                    const float* weight, const float* bias, int64_t rows,
+                    int64_t cols, float eps, suStream_t stream);
+
+at::Tensor LayerNormParam(const at::Tensor& input, const at::Tensor& param) {
+  if (!param.defined()) return {};
+  TORCH_CHECK(param.device() == input.device(),
+              "native_layer_norm: expected parameters on the input device");
+  TORCH_CHECK(param.scalar_type() == input.scalar_type() ||
+                  param.scalar_type() == at::kFloat,
+              "native_layer_norm: parameter dtype must match input or be Float");
+  return ConvertDense(param.contiguous(), at::kFloat);
+}
+
 }  // namespace biren
+
+at::Tensor BirenPrivSoftmax(const at::Tensor& self, int64_t dim, bool half_to_float) {
+  const auto axis = at::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK(
+      !half_to_float || self.scalar_type() == at::kHalf,
+      "Softmax with half_to_float expects self to be Half");
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type())) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::_softmax>::call(self, dim, half_to_float);
+  }
+  const auto out_dtype = half_to_float ? at::kFloat : self.scalar_type();
+  if (self.numel() == 0) {
+    return at::empty(self.sizes(), self.options().dtype(out_dtype));
+  }
+  auto input = biren::ConvertDense(self.contiguous(), at::kFloat);
+  auto out = at::empty(self.sizes(), self.options().dtype(at::kFloat));
+  const int64_t dim_size = self.dim() ? self.size(axis) : 1;
+  const int64_t inner = self.dim() ? c10::multiply_integers(self.sizes().slice(axis + 1)) : 1;
+  const int64_t outer = self.numel() / dim_size / inner;
+  const auto stream = GetCurrentStreamForDevice(self.get_device());
+  const auto status = biren::Softmax(
+      out.data_ptr<float>(), input.const_data_ptr<float>(), outer, inner,
+      dim_size, reinterpret_cast<suStream_t>(stream));
+  TORCH_CHECK(status == suSuccess, "_softmax failed: ", suGetErrorString(status));
+  return biren::ConvertDense(out, out_dtype);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(PrivSoftmaxFn, priv_softmax_dispatcher, Backend::kBiren, BirenPrivSoftmax);
 
 at::Tensor BirenAddTensor(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
   const auto dtype = at::result_type(self, other);
@@ -314,6 +376,29 @@ at::Tensor BirenBmm(const at::Tensor& self, const at::Tensor& other) {
 
 REGISTER_IMPL_TO_DISPATCHER(BmmFn, bmm_dispatcher, Backend::kBiren, BirenBmm);
 
+at::Tensor BirenGelu(const at::Tensor& self, c10::string_view approximate) {
+  TORCH_CHECK(
+      approximate == "none" || approximate == "tanh",
+      "approximate argument must be either none or tanh");
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type())) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::gelu>::call(self, approximate);
+  }
+  if (self.numel() == 0) return at::empty(self.sizes(), self.options());
+  auto input = biren::ConvertDense(self.contiguous(), at::kFloat);
+  auto out = at::empty(self.sizes(), self.options().dtype(at::kFloat));
+  const auto stream = GetCurrentStreamForDevice(self.get_device());
+  const auto status = biren::Gelu(
+      out.data_ptr<float>(), input.const_data_ptr<float>(), self.numel(),
+      approximate == "tanh", reinterpret_cast<suStream_t>(stream));
+  TORCH_CHECK(status == suSuccess, "gelu failed: ", suGetErrorString(status));
+  return biren::ConvertDense(out, self.scalar_type());
+}
+
+REGISTER_IMPL_TO_DISPATCHER(GeluFn, gelu_dispatcher, Backend::kBiren, BirenGelu);
+
 at::Tensor BirenMm(const at::Tensor& self, const at::Tensor& other) {
   TORCH_CHECK(
       self.device() == other.device(),
@@ -403,6 +488,52 @@ at::Tensor BirenMulTensor(const at::Tensor& self, const at::Tensor& other) {
 }
 
 REGISTER_IMPL_TO_DISPATCHER(MulTensorFn, mul_tensor_dispatcher, Backend::kBiren, BirenMulTensor);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> BirenNativeLayerNorm(const at::Tensor& self, at::IntArrayRef normalized_shape, const std::optional<at::Tensor>& weight, const std::optional<at::Tensor>& bias, double eps) {
+  c10::DeviceGuard guard(self.device());
+  if (!biren::Supported(self.scalar_type())) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::native_layer_norm>::call(
+        self, normalized_shape, weight, bias, eps);
+  }
+  const auto w = weight.value_or(at::Tensor());
+  const auto b = bias.value_or(at::Tensor());
+  const auto [rows, cols] = at::native::_check_layer_norm_inputs(
+      self, normalized_shape, w, b);
+  TORCH_CHECK(!w.defined() || !b.defined() || w.scalar_type() == b.scalar_type(),
+              "native_layer_norm: weight and bias must have the same dtype");
+  const auto stats_dtype = w.defined() ? w.scalar_type()
+      : (b.defined() ? b.scalar_type() : self.scalar_type());
+  auto stats_shape = self.sizes().vec();
+  std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
+  const auto options = self.options().dtype(at::kFloat);
+  auto out = at::empty(self.sizes(), options);
+  auto mean = at::empty(stats_shape, options);
+  auto rstd = at::empty(stats_shape, options);
+  auto input = biren::ConvertDense(self.contiguous(), at::kFloat);
+  auto weight_float = biren::LayerNormParam(self, w);
+  auto bias_float = biren::LayerNormParam(self, b);
+  if (rows > 0) {
+    const auto stream = GetCurrentStreamForDevice(self.get_device());
+    const auto status = biren::LayerNorm(
+        out.data_ptr<float>(), mean.data_ptr<float>(),
+        rstd.data_ptr<float>(), input.const_data_ptr<float>(),
+        weight_float.defined() ? weight_float.const_data_ptr<float>() : nullptr,
+        bias_float.defined() ? bias_float.const_data_ptr<float>() : nullptr,
+        rows, cols, static_cast<float>(eps),
+        reinterpret_cast<suStream_t>(stream));
+    TORCH_CHECK(
+        status == suSuccess,
+        "native_layer_norm failed: ", suGetErrorString(status));
+  }
+  return std::make_tuple(
+      biren::ConvertDense(out, self.scalar_type()),
+      biren::ConvertDense(mean, stats_dtype),
+      biren::ConvertDense(rstd, stats_dtype));
+}
+
+REGISTER_IMPL_TO_DISPATCHER(NativeLayerNormFn, native_layer_norm_dispatcher, Backend::kBiren, BirenNativeLayerNorm);
 
 at::Tensor BirenNeg(const at::Tensor& self) {
   c10::DeviceGuard guard(self.device());
