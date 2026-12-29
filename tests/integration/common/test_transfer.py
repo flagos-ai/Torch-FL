@@ -40,6 +40,42 @@ def test_host_to_device_round_trip():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "source,shape",
+    [
+        (torch.tensor(3), (2, 3)),
+        (torch.arange(3), (2, 3)),
+        (torch.arange(6.0)[::2], (2, 3)),
+        (torch.arange(3.0).view(1, 3), (0, 3)),
+        (torch.tensor(1.5), ()),
+    ],
+)
+def test_host_copy_broadcasts_before_transfer(source, shape):
+    expected = torch.full((torch.Size(shape).numel() + 2,), -7.0)
+    storage = expected.to(DEVICE)
+    target = storage[1:-1].view(shape)
+    expected[1:-1].view(shape).copy_(source)
+    assert target.copy_(source) is target
+    assert target.device == torch.device(DEVICE)
+    assert target.dtype == expected.dtype
+    assert target.shape == shape
+    torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("shape", [(3, 2), (3, 3), (1, 2, 3), (2,)])
+def test_host_copy_rejects_incompatible_shapes_before_write(shape):
+    source = torch.ones(shape)
+    expected = torch.full((12,), -7.0)
+    storage = expected.to(DEVICE)
+    with pytest.raises(RuntimeError):
+        expected[1:7].view(2, 3).copy_(source)
+    with pytest.raises(RuntimeError):
+        storage[1:7].view(2, 3).copy_(source)
+    torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_blocking_round_trip_across_devices():
     previous_device = torch_fl.flagos.current_device()
     device_count = torch_fl.flagos.device_count()
