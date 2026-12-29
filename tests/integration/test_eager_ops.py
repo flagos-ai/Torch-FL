@@ -241,6 +241,7 @@ def test_repeat_interleave_counts_handles_small_inputs(require_ops, repeats):
         ([0, 2, 1], 2, "allocated size does not match"),
         ([1, 2], 4, "allocated size does not match"),
         ([(1 << 63) - 1, 1], 0, "overflow"),
+        ([(1 << 63) - 1, (1 << 63) - 1, 2], 0, "overflow"),
     ],
 )
 def test_repeat_interleave_counts_rejects_invalid_sizes(

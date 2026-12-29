@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <tuple>
 
 namespace at::native::flagos::hygon {
@@ -42,6 +43,64 @@ inline std::tuple<at::Tensor, at::Tensor> SortVector(
     sort(scratch.data_ptr());
   }
   return {values, indices};
+}
+
+template <typename Launch>
+inline void WithScratch(const at::Tensor& input, Launch launch) {
+  size_t bytes = 0;
+  launch(nullptr, bytes);
+  auto scratch = at::empty({static_cast<int64_t>(std::max<size_t>(1, bytes))},
+                           input.options().dtype(at::kByte));
+  launch(scratch.data_ptr(), bytes);
+}
+
+inline void ScanVector(const at::Tensor& input, at::Tensor& output) {
+  if (!input.numel()) return;
+  const c10::DeviceGuard guard(input.device());
+  const auto stream = ::GetCurrentStreamForDevice(input.device().index());
+  WithScratch(input, [&](void* scratch, size_t& bytes) {
+    CheckLaunch(PrefixSum(scratch, bytes, input.const_data_ptr<int64_t>(),
+                          output.data_ptr<int64_t>(), static_cast<int>(input.numel()), stream),
+                "inclusive_scan");
+  });
+}
+
+inline at::Tensor NonzeroVector(const at::Tensor& mask) {
+  const c10::DeviceGuard guard(mask.device());
+  const auto stream = ::GetCurrentStreamForDevice(mask.device().index());
+  auto buffer = at::empty({mask.numel() + 1}, mask.options().dtype(at::kLong));
+  auto* data = buffer.data_ptr<int64_t>();
+  int64_t length = 0;
+  WithScratch(mask, [&](void* scratch, size_t& bytes) {
+    CheckLaunch(SelectIndices(scratch, bytes, mask.const_data_ptr<bool>(), data,
+                              data + mask.numel(), static_cast<int>(mask.numel()), &length,
+                              stream), "select");
+  });
+  return buffer.as_strided({length, 1}, {1, length});
+}
+
+inline at::Tensor RepeatVector(const at::Tensor& counts, std::optional<int64_t> expected) {
+  const c10::DeviceGuard guard(counts.device());
+  const auto n = counts.numel();
+  if (!n) return at::empty({0}, counts.options());
+  const auto stream = ::GetCurrentStreamForDevice(counts.device().index());
+  auto prefix = at::empty({n + 1}, counts.options());
+  int64_t status = 0;
+  WithScratch(counts, [&](void* scratch, size_t& bytes) {
+    CheckLaunch(ScanRepeats(scratch, bytes, counts.const_data_ptr<int64_t>(),
+                            prefix.data_ptr<int64_t>(), static_cast<int>(n),
+                            expected.has_value(), expected.value_or(0), &status, stream),
+                "repeat_interleave scan");
+  });
+  TORCH_CHECK(status != -1, "repeats can not be negative");
+  TORCH_CHECK(status != -2, "repeat_interleave output size overflow");
+  TORCH_CHECK(status != -3, "allocated size does not match required size");
+  auto result = at::empty({expected.value_or(status)}, counts.options());
+  if (result.numel()) {
+    CheckLaunch(ExpandRepeats(prefix.const_data_ptr<int64_t>(), result.data_ptr<int64_t>(),
+                              static_cast<int>(n), stream), "repeat_interleave expand");
+  }
+  return result;
 }
 
 inline at::Tensor DoubleSoftmax(const at::Tensor& input, int64_t dim) {

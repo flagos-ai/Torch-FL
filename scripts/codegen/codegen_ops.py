@@ -1892,7 +1892,15 @@ def gen_flaggems_python_kernel(
             )
         if op in ("cumsum", "cumsum.out"):
             destination = ""
-            call = '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});\n'
+            call = (
+                "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+                "    auto result = at::empty(self.sizes(), self.options());\n"
+                "    hygon::ScanVector(self, result);\n"
+                "    return result;\n"
+                "#else\n"
+                '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});\n'
+                "#endif\n"
+            )
             if op == "cumsum.out":
                 destination = (
                     " &&\n"
@@ -1901,6 +1909,12 @@ def gen_flaggems_python_kernel(
                 )
                 call = (
                     "    at::assert_no_partial_overlap(out, self);\n"
+                    "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+                    "    if (out.data_ptr() != self.data_ptr()) {\n"
+                    "      hygon::ScanVector(self, out);\n"
+                    "      return out;\n"
+                    "    }\n"
+                    "#endif\n"
                     '    CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self, out});\n'
                     "    return out;\n"
                 )
@@ -1921,7 +1935,11 @@ def gen_flaggems_python_kernel(
                 "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&\n"
                 "      self.numel() <= 1024 * 1024) {\n"
+                "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+                "    return hygon::NonzeroVector(self);\n"
+                "#else\n"
                 '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});\n'
+                "#endif\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -3204,6 +3222,11 @@ def gen_flaggems_python_kernel(
     if op == "repeat_interleave.Tensor":
         layout_prelude += (
             "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+            "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+            "  if (repeats.scalar_type() == at::kLong && repeats.dim() == 1 && repeats.is_contiguous() && !repeats.is_neg() &&\n"
+            "      repeats.numel() <= std::numeric_limits<int>::max())\n"
+            "    return hygon::RepeatVector(repeats, output_size);\n"
+            "#endif\n"
             '  auto expanded = CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave", {repeats, output_size});\n'
             '  TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");\n'
             "  return expanded;\n"
