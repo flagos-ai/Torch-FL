@@ -1297,3 +1297,86 @@ def test_native_layer_norm_matches_cpu(
         torch.testing.assert_close(
             result.cpu(), reference, rtol=rtol, atol=atol, equal_nan=True
         )
+
+
+_ACTIVATION_ROUTES = [
+    pytest.param("sigmoid", torch.sigmoid, id="sigmoid"),
+    pytest.param("tanh", torch.tanh, id="tanh"),
+    pytest.param("silu", F.silu, id="silu"),
+]
+
+
+def _activation_views(cpu, layout):
+    source = cpu.to(DEVICE)
+    if layout == "transposed":
+        cpu, source = cpu.transpose(0, 1), source.transpose(0, 1)
+    elif layout == "sliced":
+        cpu, source = cpu[:, 1::2, ::2], source[:, 1::2, ::2]
+    else:
+        return cpu[:, :0], source[:, :0]
+    assert not source.is_contiguous()
+    return cpu, source
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("name,activation", _ACTIVATION_ROUTES)
+@pytest.mark.parametrize("layout", ["transposed", "sliced", "empty"])
+def test_activation_preserves_values_and_input(
+    require_ops, dtype, route, name, activation, layout
+):
+    require_ops(route, name)
+    cpu, source = _activation_views(values((2, 6, 9), dtype) * 8, layout)
+    expected = activation(cpu)
+    actual = activation(source)
+
+    assert actual.device == DEVICE
+    assert actual.dtype == expected.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+    assert_exact(source, cpu)
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("name,activation", _ACTIVATION_ROUTES)
+@pytest.mark.parametrize("layout", ["transposed", "sliced", "empty"])
+def test_activation_backward_preserves_values_and_inputs(
+    require_ops, dtype, route, name, activation, layout
+):
+    require_ops(route, name + "_backward")
+    cpu = values((2, 6, 9), dtype) * 8
+    # SiLU saves the input. Sigmoid and tanh save the forward result.
+    cpu_saved, saved = _activation_views(
+        cpu if name == "silu" else activation(cpu), layout
+    )
+    cpu_grad, grad = _activation_views(values(cpu.shape, dtype) + 0.25, layout)
+    op = getattr(torch.ops.aten, name + "_backward").default
+    expected = op(cpu_grad, cpu_saved)
+    actual = op(grad, saved)
+
+    assert actual.device == DEVICE
+    assert actual.dtype == expected.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+    assert_exact(grad, cpu_grad)
+    assert_exact(saved, cpu_saved)
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("name,activation", _ACTIVATION_ROUTES)
+def test_activation_gradient_matches_cpu(require_ops, dtype, route, name, activation):
+    require_ops(route, name, name + "_backward")
+    # Cover rounding of the device's saved forward result near saturation.
+    indices = torch.arange(17 * 33).reshape(17, 33)
+    cpu = ((indices % 141) / 9 - 8).to(dtype).requires_grad_()
+    source = cpu.detach().to(DEVICE).requires_grad_()
+    upstream = ((indices % 19 - 9) / 8).to(dtype)
+    (expected,) = torch.autograd.grad(activation(cpu), cpu, upstream)
+    (actual,) = torch.autograd.grad(activation(source), source, upstream.to(DEVICE))
+
+    assert actual.device == DEVICE
+    assert actual.dtype == expected.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)

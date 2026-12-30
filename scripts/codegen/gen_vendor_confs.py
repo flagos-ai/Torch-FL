@@ -4010,7 +4010,7 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-# Device casts let these floating-point overloads compute in FP32.
+# All Biren kernels compute in Float, with device casts for Half and BFloat16.
 BIREN_DTYPES = {
     "_softmax": "Float,Half,BFloat16",
     "add.Tensor": "Float,Half,BFloat16",
@@ -4021,6 +4021,12 @@ BIREN_DTYPES = {
     "mul.Tensor": "Float,Half,BFloat16",
     "native_layer_norm": "Float,Half,BFloat16",
     "neg": "Float,Half,BFloat16",
+    "sigmoid": "Float,Half,BFloat16",
+    "sigmoid_backward": "Float,Half,BFloat16",
+    "silu": "Float,Half,BFloat16",
+    "silu_backward": "Float,Half,BFloat16",
+    "tanh": "Float,Half,BFloat16",
+    "tanh_backward": "Float,Half,BFloat16",
 }
 
 

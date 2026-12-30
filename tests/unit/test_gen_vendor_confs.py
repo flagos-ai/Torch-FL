@@ -801,6 +801,12 @@ def test_biren_native_conf_routes_only_measured_dtypes():
         "mul.Tensor",
         "native_layer_norm",
         "neg",
+        "sigmoid",
+        "sigmoid_backward",
+        "silu",
+        "silu_backward",
+        "tanh",
+        "tanh_backward",
     }
     assert g.vendor_native_ops("biren") == native
     assert g.vendor_registered_ops("biren") == native

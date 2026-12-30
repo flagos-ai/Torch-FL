@@ -83,3 +83,54 @@ m.impl("neg", [](const at::Tensor& self) {
             &at::native::flagos::cpu_fallback, at::_ops::neg>::call(self);
       }, self);
 });
+m.impl("sigmoid", [](const at::Tensor& self) {
+  return at::native::flagos::sigmoid_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& self) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::sigmoid>::call(self);
+      }, self);
+});
+m.impl("sigmoid_backward", [](const at::Tensor& grad, const at::Tensor& saved) {
+  TORCH_CHECK(grad.device() == saved.device(),
+              "Expected all tensors to be on the same device, but found ",
+              grad.device(), " and ", saved.device());
+  return at::native::flagos::sigmoid_backward_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& grad, const at::Tensor& saved) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::sigmoid_backward>::call(grad, saved);
+      }, grad, saved);
+});
+m.impl("silu", [](const at::Tensor& self) {
+  return at::native::flagos::silu_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& self) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::silu>::call(self);
+      }, self);
+});
+m.impl("silu_backward", [](const at::Tensor& grad, const at::Tensor& saved) {
+  TORCH_CHECK(grad.device() == saved.device(),
+              "Expected all tensors to be on the same device, but found ",
+              grad.device(), " and ", saved.device());
+  return at::native::flagos::silu_backward_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& grad, const at::Tensor& saved) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::silu_backward>::call(grad, saved);
+      }, grad, saved);
+});
+m.impl("tanh", [](const at::Tensor& self) {
+  return at::native::flagos::tanh_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& self) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::tanh>::call(self);
+      }, self);
+});
+m.impl("tanh_backward", [](const at::Tensor& grad, const at::Tensor& saved) {
+  TORCH_CHECK(grad.device() == saved.device(),
+              "Expected all tensors to be on the same device, but found ",
+              grad.device(), " and ", saved.device());
+  return at::native::flagos::tanh_backward_dispatcher.DispatchWithFallback(
+      [](const at::Tensor& grad, const at::Tensor& saved) {
+        return at::native::call_fallback_fn<
+            &at::native::flagos::cpu_fallback, at::_ops::tanh_backward>::call(grad, saved);
+      }, grad, saved);
+});

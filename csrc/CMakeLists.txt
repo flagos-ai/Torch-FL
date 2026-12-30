@@ -841,8 +841,16 @@ elseif(_flagos_is_biren)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} biren_runtime)
   if(FLAGOS_BUILD_VENDOR)
     target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_BIREN_KERNEL=1)
-    target_include_directories(${LIBRARY_NAME} PRIVATE "${SUBLAS_INCLUDE_DIR}")
-    target_link_libraries(${LIBRARY_NAME} PRIVATE "${SUBLAS_LIB}")
+    # sudnn_eager.h and sudnn_share.h live in separate component include dirs.
+    target_include_directories(${LIBRARY_NAME} PRIVATE
+        "${SUBLAS_INCLUDE_DIR}"
+        "${SUDNN_EAGER_INCLUDE_DIR}"
+        "${SULIB_INCLUDE_DIR}")
+    target_link_libraries(${LIBRARY_NAME} PRIVATE
+        "${SUBLAS_LIB}" "${SUDNN_EAGER_LIB}" "${SULIB_LIB}")
+    # suDNN's transitive libraries have no search path of their own. Use
+    # DT_RPATH so the SDK directories also resolve those dependencies.
+    target_link_options(${LIBRARY_NAME} PRIVATE "LINKER:--disable-new-dtags")
     set(_biren_cast_src "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/biren/generated/biren_cast.su")
     set(_biren_cast_obj "${CMAKE_CURRENT_BINARY_DIR}/biren_cast.o")
     # BRCC must device-link the fat binary before the host linker sees the
