@@ -24,7 +24,7 @@ def is_current_stream_capturing() -> bool:
     query = getattr(_C, "_is_current_cuda_stream_capturing", None)
     if query is None:
         raise NotImplementedError(
-            "CUDA capture status requires Hygon, MetaX, NVIDIA Native Host or T-Head Native Host"
+            "CUDA capture status requires Hygon, MetaX, Moore Threads Native Host, NVIDIA Native Host or T-Head Native Host"
         )
     return query()
 
@@ -41,7 +41,7 @@ class CUDAGraph:
     def __init__(self):
         if not hasattr(_C, "_capture_cuda_graph"):
             raise NotImplementedError(
-                "CUDA Graphs require Hygon, MetaX, NVIDIA Native Host or T-Head Native Host"
+                "CUDA Graphs require Hygon, MetaX, Moore Threads Native Host, NVIDIA Native Host or T-Head Native Host"
             )
         self._executable = None
         self._recording = False

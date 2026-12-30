@@ -98,7 +98,8 @@ default stream. Calling it inside a side-stream context leaves the current
 stream unchanged. The handle supports `Tensor.record_stream`.
 
 With CPU-only PyTorch, Hygon and MetaX expose `torch.flagos.CUDAGraph`
-on ordinary and Native Host wheels. NVIDIA and T-Head require Native Host.
+on ordinary and Native Host wheels. NVIDIA, T-Head and Moore Threads require
+Native Host. Moore Threads uses MUSA Graphs.
 Hygon records a HIPGraph through DTK and MetaX uses MACA. Run any lazy initialization before capture and keep
 the graph's input tensors alive at their original addresses. Capture runs on
 the current non-default FlagOS stream. Replay enqueues work on the current

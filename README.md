@@ -41,7 +41,7 @@ See the [device selection and synchronization examples](docs/getting-started/qui
 | Task | Platform | How to get started |
 |---|---|---|
 | Capture and replay deterministic inference | Huawei Ascend | Record a forward pass on a dedicated stream with [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend). |
-| Capture and replay GPU operations | Hygon and MetaX wheels, NVIDIA and T-Head PPU Native Host builds | Use [`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) with CPU-only PyTorch. Hygon records a HIPGraph through DTK. |
+| Capture and replay GPU operations | Hygon and MetaX wheels, NVIDIA, T-Head PPU and Moore Threads Native Host builds | Use [`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) with CPU-only PyTorch. Hygon records a HIPGraph through DTK. |
 | Reuse projection weights and apply positional embeddings | Huawei Ascend | Try [packed BF16 projections](docs/vendors/ascend/installation.md#packed-bf16-projection) and [rotary position embeddings](docs/vendors/ascend/installation.md#rotary-position-embedding). |
 
 ## Capabilities

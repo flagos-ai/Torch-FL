@@ -30,7 +30,7 @@ if(_flagos_is_cuda)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_BINDINGS=1)
 endif()
 
-if(_flagos_is_dcu OR _flagos_is_metax OR (FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu)))
+if(_flagos_is_dcu OR _flagos_is_metax OR (FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_musa)))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
 endif()
 
