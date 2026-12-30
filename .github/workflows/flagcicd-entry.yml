@@ -204,10 +204,11 @@ jobs:
           path: platform-reports
       - name: Aggregate and check planned execution
         env:
+          GH_TOKEN: ${{ github.token }}
           FLAGCICD_PLAN: ${{ needs.plan.outputs.context }}
           JOB_RESULTS: ${{ toJSON(needs) }}
         run: >-
-          python .github/scripts/flagcicd_report.py summary
+          python .github/scripts/flagcicd_report.py summary --diagnostics
           --plan-file execution-plan/flagcicd-plan.json
           --directory platform-reports --output flagcicd-run-summary.json
       - name: Retain run summary
