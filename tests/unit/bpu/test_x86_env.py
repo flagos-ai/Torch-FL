@@ -52,6 +52,11 @@ def fake_x86(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     monkeypatch.setattr(C, "X86_PYTHON", str(py))
     monkeypatch.setattr(C, "X86_STUBS", "")
+    # Use only the synthetic tree, not the board's installed guest libraries
+    # or search paths inherited from the shell running pytest.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("PYTHONPATH", "BOX64_LD_LIBRARY_PATH", "FLAGOS_BPU_X86_RUNTIME"):
+        monkeypatch.delenv(name, raising=False)
     return root
 
 

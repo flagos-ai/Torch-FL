@@ -138,6 +138,15 @@ def install_klx_cuda_shim():
     # flagos owns real event and stream objects over the same runtime.
     cuda.Event = flagos.Event
     cuda.Stream = flagos.Stream
+    capture_query = getattr(flagos, "_compat_stream_capture", lambda: False)
+    cuda.is_current_stream_capturing = capture_query
+    graphs_mod = getattr(cuda, "graphs", None)
+    if graphs_mod is not None:
+        graphs_mod.is_current_stream_capturing = capture_query
+        if isinstance(
+            getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", None), type
+        ):
+            graphs_mod._cuda_isCurrentStreamCapturing = capture_query
 
 
 def patch_klx_flag_gems_device_name():
@@ -189,8 +198,24 @@ def patch_klx_flag_gems_device_name():
                 setattr(module, attr, _FLAGGEMS_DEVICE_NAME)
 
 
+def patch_klx_addmm_launch():
+    """Keep the stateful XPU launch cache out of Dynamo's graph."""
+    # Tracing LibEntry.run can cache a None kernel on the first launch.
+    # Only the launcher is opaque: Dynamo still sees addmm's tensor operations.
+    for name in (
+        "_kunlunxin.ops.addmm",
+        "flag_gems.runtime.backend._kunlunxin.ops.addmm",
+    ):
+        kernel = getattr(sys.modules.get(name), "addmm_kernel", None)
+        run = getattr(kernel, "run", None)
+        if callable(run) and not getattr(run, "_torchdynamo_disable", False):
+            kernel.run = torch.compiler.disable(run)
+
+
 def restore_klx_torch_randperm():
     """Keep the Kunlunxin wheel's native ATen randperm and generator handling."""
+    # Each import alias can wrap the factory installed by the previous import.
+    originals = {}
     for name in (
         "_kunlunxin.ops.randperm",
         "flag_gems.runtime.backend._kunlunxin.ops.randperm",
@@ -198,6 +223,15 @@ def restore_klx_torch_randperm():
         module = sys.modules.get(name)
         wrapper = getattr(module, "_kunlunxin_randperm_dispatch", None)
         original = getattr(module, "_torch_randperm", None)
-        if torch.randperm is wrapper and callable(original):
-            torch.randperm = original
+        if callable(wrapper) and callable(original):
+            originals[id(wrapper)] = original
+
+    factory = torch.randperm
+    seen = set()
+    while id(factory) in originals:
+        if id(factory) in seen:
             return
+        seen.add(id(factory))
+        factory = originals[id(factory)]
+    if seen:
+        torch.randperm = factory

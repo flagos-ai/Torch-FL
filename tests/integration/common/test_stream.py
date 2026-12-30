@@ -54,6 +54,30 @@ def test_current_stream_exposes_the_protocol():
 
 
 @pytest.mark.anyplatform
+def test_set_stream_selects_current_stream():
+    flagos = torch.flagos
+    previous = flagos.current_stream(DEVICE)
+    side = flagos.Stream(device=0)
+    with flagos.stream(side):
+        expected = flagos.current_stream(DEVICE).stream_id
+        if hasattr(torch_fl._C, "_get_native_default_raw_stream"):
+            default = flagos.default_stream(DEVICE)
+            assert default.device == torch.device(DEVICE)
+            assert default.stream_id == torch_fl._C._get_native_default_raw_stream(0)
+            assert flagos.current_stream(DEVICE).stream_id == expected
+            torch.empty(1, device=DEVICE).record_stream(default)
+
+    try:
+        flagos.set_stream(side)
+        assert flagos.current_stream(DEVICE).stream_id == expected
+        flagos.set_stream(None)
+        assert flagos.current_stream(DEVICE).stream_id == expected
+    finally:
+        flagos.set_stream(previous)
+    assert flagos.current_stream(DEVICE).stream_id == previous.stream_id
+
+
+@pytest.mark.anyplatform
 def test_matmul_on_non_default_stream_matches_default():
     a, b = _operands()
     reference = torch.mm(a, b)
@@ -67,6 +91,31 @@ def test_matmul_on_non_default_stream_matches_default():
     torch_fl.flagos.synchronize()
     torch.testing.assert_close(on_other.cpu(), on_default.cpu(), rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(on_other.cpu(), reference, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("op", ["index_select", "index_add"])
+def test_indexing_reads_indices_produced_on_current_stream(dtype, op):
+    source = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+    indices = torch.tensor([8, 2, 8, 0], dtype=dtype)
+    updates = torch.ones((4, 4))
+    device_source = source.to(DEVICE)
+    device_indices = indices.to(DEVICE)
+    device_updates = updates.to(DEVICE)
+    stream = torch_fl.flagos.Stream()
+    with torch_fl.flagos.stream(stream):
+        shifted = device_indices + 1
+        if op == "index_select":
+            actual = device_source.index_select(0, shifted)
+            expected = source.index_select(0, indices + 1)
+        else:
+            actual = device_source.index_add(0, shifted, device_updates)
+            expected = source.index_add(0, indices + 1, updates)
+    stream.synchronize()
+
+    assert actual.device == device_source.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
@@ -98,6 +147,63 @@ def test_event_wait_orders_work_across_streams():
     torch.testing.assert_close(out.cpu(), reference, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.anyplatform
+def test_event_rerecord_orders_repeated_stream_handoffs():
+    first, second = torch_fl.flagos.Stream(), torch_fl.flagos.Stream()
+    event = torch_fl.flagos.Event()
+    host = torch.linspace(-2.0, 2.0, 4097)
+    with torch_fl.flagos.stream(first):
+        value = host.to(DEVICE)
+        event.record()
+        x = torch.cos(value)
+        event.record()
+    with torch_fl.flagos.stream(second):
+        event.wait()
+        y = torch.cos(x)
+        event.record()
+    with torch_fl.flagos.stream(first):
+        event.wait()
+        result = torch.cos(y)
+        event.record()
+    event.synchronize()
+    assert event.query()
+    assert result.device == value.device
+    torch.testing.assert_close(result.cpu(), torch.cos(torch.cos(torch.cos(host))))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("release_stream_first", [False, True])
+def test_record_stream_covers_later_consumer_work(release_stream_first):
+    producer, consumer = torch.flagos.Stream(), torch.flagos.Stream()
+    ready, done = torch.flagos.Event(), torch.flagos.Event()
+    host = (torch.arange(256 * 256).reshape(256, 256) % 13).float()
+    with torch.flagos.stream(producer):
+        source = host.to(DEVICE)
+        ready.record(producer)
+
+    with torch.flagos.stream(consumer):
+        weight = torch.eye(256).to(DEVICE)
+        ready.wait(consumer)
+        source.record_stream(consumer)
+        source.record_stream(consumer)
+        # The consumer reads the source after both registrations.
+        for _ in range(4):
+            weight = torch.mm(weight, weight)
+        # Keep the consumer busy, but check the copy without matmul roundoff.
+        result = source.clone()
+        done.record(consumer)
+
+    if release_stream_first:
+        del consumer
+    del source
+    with torch.flagos.stream(producer):
+        replacement = torch.full_like(host, -1).to(DEVICE)
+    done.synchronize()
+    assert result.device == torch.device(DEVICE)
+    torch.testing.assert_close(result.cpu(), host, rtol=0, atol=0)
+    torch.testing.assert_close(replacement.cpu(), torch.full_like(host, -1))
+
+
 def _assert_compiled_stream_chain():
     from torch._inductor import metrics
 
@@ -122,7 +228,9 @@ def _assert_compiled_stream_chain():
         backend="flagos",
         fullgraph=True,
         options={
-            "triton.autotune_pointwise": False,
+            # HCU must benchmark candidates without allocating CUDA storage.
+            "triton.autotune_pointwise": torch_fl._platform.build_info().vendor
+            == "hygon",
             "max_autotune": False,
             "max_autotune_pointwise": False,
             "fx_graph_cache": False,

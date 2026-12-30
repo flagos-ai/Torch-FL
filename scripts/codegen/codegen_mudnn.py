@@ -617,6 +617,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other,
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
 {host_scalar_route}  if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
@@ -784,6 +785,7 @@ T_BINARY_ALPHA_INPLACE = (
     """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto cpu = self.cpu();
@@ -1552,11 +1554,14 @@ T_LAYER_NORM = """\
   auto mean = at::empty(stat_shape, input_c.options());
   auto rstd = at::empty(stat_shape, input_c.options());
 
+  // weight/bias are moved onto input's device: an unmoved CPU one reaches mudnn
+  // through the raw-pointer wrapper as device memory (#524). The generated
+  // default is already on input's device, so this is a no-op for that case.
   auto w = weight.has_value() && weight.value().defined()
-      ? weight.value().contiguous()
+      ? weight.value().to(input_c.device()).contiguous()
       : at::ones(normalized_shape, input_c.options());
   auto b = bias.has_value() && bias.value().defined()
-      ? bias.value().contiguous()
+      ? bias.value().to(input_c.device()).contiguous()
       : at::zeros(normalized_shape, input_c.options());
 
   std::vector<int> axes;
@@ -1625,8 +1630,9 @@ T_LAYER_NORM_BWD = """\
   const int64_t ndim = input_c.dim();
   const int64_t naxes = static_cast<int64_t>(normalized_shape.size());
 
+  // See the forward above: an unmoved CPU weight would be read as device memory.
   auto w = weight.has_value() && weight.value().defined()
-      ? weight.value().contiguous()
+      ? weight.value().to(input_c.device()).contiguous()
       : at::ones(normalized_shape, input_c.options());
   auto d_input = at::empty(input_c.sizes(), input_c.options());
   auto d_weight = at::empty(normalized_shape, input_c.options());
@@ -2635,6 +2641,11 @@ T_SORT = """\
   const auto strides = self.is_non_overlapping_and_dense()
       ? self.strides().vec()
       : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {{
+    at::maybe_wrap_dim(dim, self.dim());
+    return {{at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))}};
+  }}
   auto restore_layout = [&](const at::Tensor& tensor) {{
     if (tensor.device() == self.device() && tensor.strides().equals(strides)) {{
       return tensor;
@@ -2947,8 +2958,9 @@ CATEGORIES = {
 # Categories whose mudnn mode is arithmetic, and therefore rejects bool operands
 # ("Unsupported binary mode: MUL, with left data type: BOOL"). PyTorch does
 # define bool arithmetic, so these kernels use the stricter predicate and let
-# bool take the CPU fallback. The comparison and logical categories accept bool
-# natively, and the reductions cast to the accumulate dtype before running.
+# unsupported bool arithmetic use the fallback. mul.Tensor can use LOGICAL_AND
+# for Bool results. Comparisons and logical modes already accept Bool, and
+# reductions cast to the accumulation dtype before running.
 ARITHMETIC_CATEGORIES = {
     "unary",
     "unary_alpha_const",
@@ -3101,6 +3113,7 @@ FILE_HEADER = """\
 #include <ATen/ops/cross_entropy_loss_compositeimplicitautograd_dispatch.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/mul_compositeexplicitautograd_dispatch.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
@@ -3122,13 +3135,24 @@ namespace at::native::flagos {
 namespace musa_ops = at::native::flagos::musa_ops;
 
 namespace {
+at::Tensor MusaFallbackToCPU(const at::Tensor& tensor, const char* op) {
+  TORCH_CHECK(CpuFallbackAllowed(), "MUSA operator does not permit CPU fallback: ", op);
+  return tensor.cpu();
+}
+
 std::optional<at::Scalar> HostFloatScalar(const at::Tensor& tensor,
                                          const at::Tensor& other,
                                          at::ScalarType compute_dtype) {
   const auto dtype = tensor.scalar_type();
   if (!tensor.is_privateuseone() || (dtype != at::kFloat && dtype != at::kBFloat16) ||
-      !other.is_cpu() || other.dim() != 0 || !other.is_floating_point() ||
+      !other.is_cpu() || other.dim() != 0 ||
       tensor.is_conj() || tensor.is_neg() || at::result_type(tensor, other) != dtype) {
+    return std::nullopt;
+  }
+  // Python integers are wrapped CPU Long tensors. Keep the scalar on the host
+  // through SetAlpha so the device launch can be recorded during capture.
+  if (!other.is_floating_point() &&
+      (other.scalar_type() != at::kLong || !other.unsafeGetTensorImpl()->is_wrapped_number())) {
     return std::nullopt;
   }
   // The Binary path would first convert the scalar to the compute dtype.
@@ -3332,6 +3356,14 @@ def main():
                 else "MudnnSupportsDtype"
             ),
         )
+        if op == "mul.Tensor":
+            # The binary prologue promotes mixed operands before the MuDNN call.
+            # Only Bool x Bool needs logical AND in place of numeric MUL.
+            fmt["dtype_pred"] = "MudnnSupportsDtype"
+            fmt["mode_set"] = (
+                "  using Mode = musa_ops::mudnn::Binary::Mode;\n"
+                "  op.SetMode(result_dtype == at::kBool ? Mode::LOGICAL_AND : Mode::MUL);"
+            )
         if cat == "reduce_all_dtype":
             if mode_name not in EMPTY_ALL_REDUCE_IDENTITY:
                 raise SystemExit(
@@ -3393,7 +3425,14 @@ def main():
         for key in ("PrivateUse1", "AutogradPrivateUse1")
         if composite_impls
     )
-    OUT_CC.write_text(FILE_HEADER + "\n".join(bodies) + FILE_FOOTER + registration)
+    # Route the explicit per-dtype host branches through the same policy as
+    # PrivateUse1's dispatch fallback. Optional tensors appear as value().
+    kernels = re.sub(
+        r"\b(\w+(?:\.value\(\))?)\.cpu\(\)",
+        r"MusaFallbackToCPU(\1, __func__)",
+        "\n".join(bodies),
+    )
+    OUT_CC.write_text(FILE_HEADER + kernels + FILE_FOOTER + registration)
 
     impl_ops = sorted(
         [op for op, _, _ in covered if op not in COMPOSITE_OPS] + handwritten

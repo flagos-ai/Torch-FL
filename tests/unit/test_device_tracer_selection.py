@@ -55,6 +55,7 @@ EXPECTED_TRACER = {
     "cuda": "cupti_device_tracer",
     "ppu": "cupti_device_tracer",
     "metax": "cupti_device_tracer",
+    "biren": "unavailable_device_tracer",
     "kunlunxin": "unavailable_device_tracer",
     "iluvatar": "cupti_device_tracer",
     "dcu": "roctracer_device_tracer",

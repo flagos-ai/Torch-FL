@@ -41,6 +41,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gen_vendor_confs as g  # noqa: E402
+from codegen_flaggems_register import AMP_WRAPPERS  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent.parent
 VENDOR = "iluvatar"
@@ -58,7 +59,8 @@ def wrapper_map():
     if not REGISTER_INC.exists():
         return {}
     text = REGISTER_INC.read_text()
-    return dict(re.findall(r'^\s*m\.impl\("([^"]+)",\s*(\w+)\);', text, flags=re.M))
+    wrappers = dict(re.findall(r'^\s*m\.impl\("([^"]+)",\s*(\w+)\);', text, flags=re.M))
+    return {**wrappers, **AMP_WRAPPERS}
 
 
 INC_HEADER = """\

@@ -49,8 +49,15 @@ def _script_arguments(module):
     ]
 
 
-def test_registry_reads_the_shared_issue_and_its_component_fix():
-    gap = _checker().registered_gaps(REGISTRY)[0]
+@pytest.fixture
+def sample_registry(tmp_path):
+    path = tmp_path / "case_gap_issues.py"
+    path.write_text(f"_ISSUES = ({_GAP},)\n", encoding="utf-8")
+    return path
+
+
+def test_registry_reads_the_shared_issue_and_its_component_fix(sample_registry):
+    gap = _checker().registered_gaps(sample_registry)[0]
     assert (gap.number, gap.repository, gap.upstream) == (
         "#710",
         "flagos-ai/Torch-FL",
@@ -58,9 +65,9 @@ def test_registry_reads_the_shared_issue_and_its_component_fix():
     )
 
 
-def test_closed_and_unavailable_issues_fail_the_gate():
+def test_closed_and_unavailable_issues_fail_the_gate(sample_registry):
     module = _checker()
-    gap = module.registered_gaps(REGISTRY)[0]
+    gap = module.registered_gaps(sample_registry)[0]
     calls = []
 
     def lookup(repository, number):
@@ -140,8 +147,17 @@ def test_registry_groups_rows_with_the_same_issue(tmp_path):
     ]
 
 
-def test_runtime_skip_finds_one_issue_across_case_and_route_rows():
+def test_runtime_skip_finds_one_issue_across_case_and_route_rows(monkeypatch):
     runtime = importlib.import_module("tests.integration.case_gap_issues")
+    upstream = "flagos-ai/FlagGems/issues/8411"
+    monkeypatch.setattr(
+        runtime,
+        "_ISSUES",
+        (
+            runtime.CaseGapIssue("#710", cases=("x::test_x",), upstream=upstream),
+            runtime.CaseGapIssue("#710", routes=("all",), upstream=upstream),
+        ),
+    )
     assert runtime.open_case_gap("#710").number == "#710"
     assert runtime.open_case_gap("all").number == "#710"
 
@@ -188,9 +204,9 @@ def test_api_issue_does_not_accept_user_supplied_gh_environment(monkeypatch):
     assert "env" not in calls[0][1]
 
 
-def test_main_fails_when_an_issue_is_closed(monkeypatch, capsys):
+def test_main_fails_when_an_issue_is_closed(monkeypatch, capsys, sample_registry):
     module = _checker()
-    gap = module.registered_gaps(REGISTRY)[0]
+    gap = module.registered_gaps(sample_registry)[0]
     monkeypatch.setattr(module, "registered_gaps", lambda _: (gap,))
     monkeypatch.setattr(
         module,
@@ -204,9 +220,9 @@ def test_main_fails_when_an_issue_is_closed(monkeypatch, capsys):
     assert "issue flagos-ai/Torch-FL/issues/710 is closed" in capsys.readouterr().out
 
 
-def test_main_fails_when_github_cannot_be_queried(monkeypatch):
+def test_main_fails_when_github_cannot_be_queried(monkeypatch, sample_registry):
     module = _checker()
-    gap = module.registered_gaps(REGISTRY)[0]
+    gap = module.registered_gaps(sample_registry)[0]
     monkeypatch.setattr(module, "registered_gaps", lambda _: (gap,))
 
     def unavailable(*_):

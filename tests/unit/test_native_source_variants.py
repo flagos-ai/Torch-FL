@@ -48,7 +48,9 @@ def published(tmp_path, monkeypatch, policy):
     )
     row["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.delitem(sys.modules, row["module"], raising=False)
-    monkeypatch.setattr(variants.importlib.metadata, "version", lambda _: "5.4.0")
+    monkeypatch.setattr(
+        variants.importlib.metadata, "version", lambda _: policy["flag_gems"]
+    )
     yield root, path
     sys.modules.pop(row["module"], None)
 
@@ -78,7 +80,7 @@ def test_policy_requires_the_selected_native_build(policy, tmp_path):
 
 @pytest.mark.parametrize(
     "vendor",
-    ["ascend", "iluvatar", "metax", "mthreads", "thead", "tsingmicro"],
+    ["ascend", "hygon", "iluvatar", "metax", "mthreads", "thead", "tsingmicro"],
 )
 def test_sources_require_native_hosts_without_bundling_vendor_torch(vendor):
     policy = cohort.load_build_policy(ROOT).source_policy(vendor)
@@ -141,7 +143,7 @@ def test_shared_lerp_loads_scalar_functions_without_the_xpu_host(
     path.parent.mkdir(parents=True)
     published = (
         "raise AssertionError('vendor host imported')\n"
-        "@pointwise_dynamic\n"
+        "@pointwise_dynamic(config=config_scalar_, is_tensor=[True, True, False])\n"
         "def lerp_scalar_kernel_head(start, end, weight):\n"
         "    return start + weight * (end - start)\n"
         "def lerp_scalar_(start, end, weight):\n"
@@ -161,11 +163,18 @@ def test_shared_lerp_loads_scalar_functions_without_the_xpu_host(
         calls.append(function.__name__)
         return function
 
-    pointwise.pointwise_dynamic = bind
+    def pointwise_dynamic(*, is_tensor, config):
+        assert config is None
+        assert is_tensor == [True, True, False]
+        return bind
+
+    pointwise.pointwise_dynamic = pointwise_dynamic
     for module in (root, triton, triton.language, pointwise):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.delitem(sys.modules, row["module"], raising=False)
-    monkeypatch.setattr(variants.importlib.metadata, "version", lambda _: "5.4.0")
+    monkeypatch.setattr(
+        variants.importlib.metadata, "version", lambda _: policy["flag_gems"]
+    )
     generated = tmp_path / "_generated"
     generated.mkdir()
     bytecode = variants.build_bytecode(policy, generated)

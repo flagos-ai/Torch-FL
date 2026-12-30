@@ -38,8 +38,8 @@ _COMPILE_BEFORE_ENQUEUE = frozenset(
 )
 _INDEXED_REDUCTIONS = "torch_fl.compat.flaggems.reductions"
 _SINGLETON_TUNER_SOURCES = {
-    "flag_gems.flagtune.cost_model": "e50a33b2950f5170041ab03a54a19d355a7ac3b4610254e9f15b04f57e280a62",
-    "flag_gems.utils.libentry": "a6bcda6d615748d4ec1be4119f245e62002d5347a4b5e983a21cb6dff933d720",
+    "flag_gems.flagtune.inference.cost_model": "d3f2c358d5519871376087c3fb413e5cf34bb239dc817f348d53b73d9bd34ee2",
+    "flag_gems.utils.libentry": "aec5b31bc381486380c47a23d2c6c3200c33f58aeefb88a61530dad79793e34e",
 }
 
 # These configurations are shared by the published kernels. The launcher
@@ -377,6 +377,10 @@ class Hosts:
         }
         self.provenance = []
         self._admit_compat_reductions(Path(torch_fl.__file__).resolve().parent)
+        self.nonzero_ranks = self.manifest.get("nonzero_ranks", {})
+        self.nonzero_provider = self.manifest.get("nonzero_provider")
+        self.index_ranks = self.manifest.get("index_ranks", {})
+        self.index_provider = self.manifest.get("index_provider")
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
@@ -410,6 +414,24 @@ class Hosts:
             )
             for rank, name in ranks.items()
         }
+        self.generated_kernel_sources.update(
+            {
+                (self.path / (name.rsplit(".", 1)[1] + ".py")).resolve(): (
+                    name,
+                    self.index_provider + ".generate_code",
+                )
+                for name in self.index_ranks.values()
+            }
+        )
+        self.generated_kernel_sources.update(
+            {
+                (self.path / (name.rsplit(".", 1)[1] + ".py")).resolve(): (
+                    name,
+                    self.nonzero_provider + ".generate_code",
+                )
+                for name in self.nonzero_ranks.values()
+            }
+        )
         self.LibEntry = LibEntry
         self.Pointwise = PointwiseDynamicFunction
         self.runtime = runtime
@@ -438,7 +460,7 @@ class Hosts:
                 self.package + "." + module_name(name)
             )
         for name, (module, function) in self.manifest["ops"].items():
-            if name not in self.original_ops:
+            if name not in self.original_ops or module == "flag_gems.ops.index_add":
                 self.original_ops[name] = getattr(self.originals[module], function)
         for module in self.modules.values():
             module._bind(self.resolve)
@@ -486,11 +508,18 @@ class Hosts:
             found = self.runtime.DeviceAPI(value)
         elif type(value) is logging.Logger:
             found = self.runtime.Logger(value)
-        elif isinstance(value, types.ModuleType) and value.__name__ == "triton":
+        elif isinstance(value, types.ModuleType) and (
+            value.__name__ == "triton"
+            or (
+                value.__name__ in self.modules
+                and value.__name__.removeprefix("flag_gems.runtime.backend.")
+                in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+            )
+        ):
             found = types.SimpleNamespace(**vars(value))
             self.objects[id(value)] = found
-            compiled = self.modules["triton"]
-            for name in self.manifest["modules"]["triton"]["functions"]:
+            compiled = self.modules[value.__name__]
+            for name in self.manifest["modules"][value.__name__]["functions"]:
                 setattr(found, name, getattr(compiled, name))
         elif isinstance(value, dict):
             found = {}
@@ -541,6 +570,9 @@ class Hosts:
                 eager_config=eager_configs.get(key, _PUBLISHED_EAGER_CONFIGS.get(key)),
                 power_of_two_heuristics=_POWER_OF_TWO_HEURISTICS.get(key, ()),
             )
+        elif type(value).__name__ == "_lru_cache_wrapper":
+            module = self.modules.get(value.__module__)
+            found = getattr(module, value.__name__, value)
         elif isinstance(value, types.FunctionType):
             identity = function_identity(value)
             if identity in self.closures:
@@ -601,6 +633,24 @@ class Hosts:
                     found.overloads = {
                         rank: self.modules[name]._gather_wrapper
                         for rank, name in self.gather_ranks.items()
+                    }
+                elif (
+                    self.nonzero_ranks
+                    and self.nonzero_provider in self.originals
+                    and kind is self.originals[self.nonzero_provider].NonzeroFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._nonzero_wrapper
+                        for rank, name in self.nonzero_ranks.items()
+                    }
+                elif (
+                    self.index_ranks
+                    and self.index_provider in self.originals
+                    and kind is self.originals[self.index_provider].IndexFunction
+                ):
+                    found.overloads = {
+                        key: self.modules[name]._index_wrapper
+                        for key, name in self.index_ranks.items()
                     }
                 elif (
                     self.padding_ranks
@@ -691,9 +741,10 @@ class Hosts:
         kunlunxin = provider in {
             "_kunlunxin.utils.pointwise_dynamic",
             "flag_gems.runtime.backend._kunlunxin.utils.pointwise_dynamic",
-        } and hashlib.sha256(Path(pointwise.__file__).read_bytes()).hexdigest() == (
-            "4a6edc2c57e3a8f1772430ad3cccbac55560d502c8520d0e4336826cfedebf56"
-        )
+        } and hashlib.sha256(Path(pointwise.__file__).read_bytes()).hexdigest() in {
+            "4a6edc2c57e3a8f1772430ad3cccbac55560d502c8520d0e4336826cfedebf56",
+            "c512c04c9ee8e01b0ebed5f2c11832588a891f26dfea9a7c2e9bd6f486920f3e",
+        }
         owner._native_pointwise_kunlunxin = kunlunxin
         single_kernel = (
             provider == "flag_gems.utils.pointwise_dynamic"
@@ -870,7 +921,6 @@ class Hosts:
 
     def activate(self):
         import flag_gems
-        import flag_gems.ops
         import torch
         from torch_fl import _build_config
 
@@ -889,11 +939,14 @@ class Hosts:
             torch.ops.flagos.strict_host_routes(True)
         if _device_artifacts is not None and _device_artifacts.required:
             _device_artifacts.block_tuning_writes()
+        # The published backend may cache the submodule without retaining
+        # an ops attribute on its parent package.
+        ops = importlib.import_module("flag_gems.ops")
         for name in self.manifest["ops"]:
             function = self.op(name)
             setattr(flag_gems, name, function)
-            if hasattr(flag_gems.ops, name):
-                setattr(flag_gems.ops, name, function)
+            if hasattr(ops, name):
+                setattr(ops, name, function)
         reductions = self.originals.get(_INDEXED_REDUCTIONS)
         if reductions is not None and _INDEXED_REDUCTIONS not in self.compatibility_ops:
             for name in ("argmin", "max_dim", "min_dim"):

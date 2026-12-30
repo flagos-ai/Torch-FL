@@ -31,7 +31,7 @@ torch_fl = pytest.importorskip("torch_fl")
 from torch_fl.accelerator.bpu.runtime import _as_numpy, _device_view  # noqa: E402
 
 on_bpu = pytest.mark.skipif(
-    torch_fl._build_accelerator() != "bpu",
+    torch_fl._build_accelerator() not in ("bpu", "drobotics"),
     reason="requires a build with FLAGOS_ACCELERATOR=bpu",
 )
 
@@ -48,7 +48,8 @@ def test_view_shares_storage_with_the_tensor():
 @on_bpu
 def test_view_reads_the_tensors_values():
     t = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    arr = _device_view(t.to("flagos"))
+    device_tensor = t.to("flagos")  # the NumPy view borrows this tensor's memory
+    arr = _device_view(device_tensor)
     np.testing.assert_array_equal(arr, t.numpy())
 
 

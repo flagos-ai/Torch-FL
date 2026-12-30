@@ -1,0 +1,28 @@
+  elem::CheckDevice(self, "masked_fill");
+  elem::CheckDevice(mask, "masked_fill");
+  elem::CheckDtype(self, "masked_fill");
+  TORCH_CHECK(mask.scalar_type() == at::kBool,
+              "s600ops: masked_fill mask must be bool, got ",
+              mask.scalar_type());
+  const auto out_shape = self.sizes().vec();
+  const auto checked = elem::BroadcastShape({&self, &mask});
+  TORCH_CHECK(checked == out_shape, "s600ops: masked_fill mask shape ",
+              mask.sizes(), " cannot broadcast to ", self.sizes());
+  Tensor out = at::empty(out_shape, self.options());
+  const int64_t n = self.numel();
+  if (n == 0) return out;
+  const auto es = elem::EffStrides(self, out_shape);
+  const auto em = elem::EffStrides(mask, out_shape);
+  const bool flt = elem::IsFloatType(self.scalar_type());
+  const bool bl = elem::IsBoolType(self.scalar_type());
+  for (int64_t i = 0; i < n; ++i) {
+    const bool m = elem::ReadB(mask, elem::Offset(i, out_shape, em));
+    if (m) {
+      if (flt) elem::WriteD(out, i, value.toDouble());
+      else if (bl) elem::WriteB(out, i, value.toBool());
+      else elem::WriteI(out, i, value.toLong());
+    } else {
+      elem::CopyElem(out, i, self, elem::Offset(i, out_shape, es));
+    }
+  }
+  return out;

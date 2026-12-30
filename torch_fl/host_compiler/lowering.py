@@ -14,6 +14,8 @@
 
 """Shared allocation/copy lowering inside captured FlagGems host programs."""
 
+import sys
+
 import flag_gems
 import torch
 
@@ -49,3 +51,15 @@ DECOMPOSITIONS = {
     torch.ops.aten.clone.default: clone,
     torch.ops.aten._to_copy.default: to_copy,
 }
+
+
+def capture_decompositions():
+    """Resolve optional graph operators after importing the requested function."""
+    # FlagGems wraps neg_func in an opaque custom op for fake tensors.
+    # Expose the same published launcher to make_fx so capture sees its grid.
+    module = sys.modules.get("flag_gems.ops.neg")
+    neg_func = getattr(module, "neg_func", None)
+    graph = getattr(torch.ops.flag_gems, "_neg_graph_v1", None)
+    if graph is not None and callable(neg_func):
+        return {**DECOMPOSITIONS, graph.default: neg_func}
+    return DECOMPOSITIONS
