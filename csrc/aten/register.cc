@@ -86,7 +86,8 @@
 #include <ATen/ops/view_as_real_native.h>
 #endif
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
-    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)))
+    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU) || \
+      defined(FLAGOS_ACCEL_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/Context.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/IndexingUtils.h>
@@ -479,7 +480,8 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
 }
 
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
-    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)))
+    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU) || \
+      defined(FLAGOS_ACCEL_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)))
 #if defined(FLAGOS_ACCEL_DCU)
 at::Tensor ComplexComponents(const at::Tensor& self) {
   return at::native::view_as_real(self.resolve_conj().resolve_neg());
@@ -946,7 +948,7 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
   auto plan = PrepareDeviceIndices(self, raw, out);
   at::native::resize_output(out, plan.output_shape);
   if (!plan.positions.defined()) return out.copy_(plan.input);
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR)
   auto selected = at::index_select(plan.flattened, plan.axis, plan.positions);
 #else
   auto selected = SelectDevicePositions(plan.flattened, plan.axis, plan.positions);
@@ -1810,7 +1812,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
   m.impl("index_select", DeviceIndexSelect);
-#elif defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#elif defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_PPU) || \
+    (defined(FLAGOS_ACCEL_ILUVATAR) && defined(FLAGOS_FLAGGEMS_PYTHON)))
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
 #endif
 #if defined(FLAGOS_ACCEL_CUDA)

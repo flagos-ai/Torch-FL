@@ -70,6 +70,22 @@ def assert_exact(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("index_on_device", [False, True])
+def test_native_advanced_index_out_preserves_strided_output(index_on_device):
+    build = torch_fl._platform.build_info()
+    if not build.native_hosts or build.vendor not in {"nvidia", "hygon", "iluvatar"}:
+        return
+    cpu = values((7, 9), BF16)
+    rows = torch.tensor([3, -1, 1, 3])
+    dst = torch.empty((9, 4), dtype=BF16, device=DEVICE).t()
+    pointer, stride = dst.data_ptr(), dst.stride()
+    index = rows.to(DEVICE) if index_on_device else rows
+    result = torch.ops.aten.index.Tensor_out(cpu.to(DEVICE), [index], out=dst)
+    assert result is dst
+    assert result.data_ptr() == pointer and result.stride() == stride
+    assert_exact(result, cpu[rows])
+
+
 @pytest.mark.parametrize("shape", [(), (2, 3)], ids=["rank_zero", "rank_two"])
 @pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
 @pytest.mark.parametrize("inplace", [False, True])
