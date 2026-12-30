@@ -23,6 +23,10 @@ using musa_ops::MusaDeviceGuard;
 
 uint64_t next_seed(const at::Tensor& tensor,
                    const std::optional<at::Generator>& generator) {
+  TORCH_CHECK(
+      tensor.device().is_privateuseone(),
+      "Expected a matching device type for generator and tensor, but found a "
+      "flagos generator with ", tensor.device(), " tensor");
   return c10::flagos::ReserveSeed(
       generator, static_cast<c10::DeviceIndex>(tensor.device().index()));
 }

@@ -104,10 +104,11 @@ steps:
     command: python -m pytest tests/unit/test_startup_subprocess.py -v --tb=short
 
   # Keep device-index and restoration coverage on the installed wheel.
+  # Dump Python stacks for slow cases before the group timeout kills pytest.
   - id: multi_device_contracts
     name: Multi-device contracts
     platforms: [hygon, metax, nvidia, thead]
-    command: python -m pytest tests/integration/ -m "multi_device" -v -s --tb=short
+    command: python -m pytest tests/integration/ -m "multi_device" -v -s --tb=short -o faulthandler_timeout=300
 
   # The MUSA runtime preflight. It is deliberately a required check rather than
   # a capability skip, and it runs before the suites it gates so a broken
@@ -139,7 +140,7 @@ steps:
     command: >-
       python -m pytest tests/integration/test_clone_dispatch_case.py
       tests/integration/test_dtype_coverage.py tests/integration/test_ops.py
-      -v -s --tb=short
+      -v -s --tb=short -o faulthandler_timeout=300
 
   # The vendor-backend group: eight selections for nine platforms today.
   #
@@ -169,9 +170,7 @@ steps:
       python -m pytest tests/integration/ops/
       -m "(dcu or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
       -k "not test_zeros_keeps_complex_dtype
-      and not test_abs_of_complex_is_real_and_correct
       and not test_ones_and_fill_keep_complex_dtype
-      and not test_complex_escape_leaves_the_float_route_alone
       and not test_running_statistics_are_updated_in_place"
       -v -s --tb=short
 
@@ -362,29 +361,10 @@ steps:
   # already measures -- the multinomial case among them.
   - id: rng
     name: Run unified RNG tests
-    platforms: [ascend, nvidia, hygon, enflame, iluvatar, kunlunxin, metax]
+    platforms: [ascend, nvidia, hygon, enflame, iluvatar, kunlunxin, metax, mthreads]
     command: >-
       python -m pytest tests/integration/ops/test_rng_dispatch.py
       -m "main_ops and not flaggems" -v -s --tb=short
-
-  # MUSA excludes four classes it cannot run yet, because the runner's murand
-  # (vendor RNG library) is broken: murandGenerateUniform/Normal fail with
-  # LAUNCH_FAILURE and randperm returns garbage (err 700), while single-device
-  # reproducibility is healthy. docs/vendors/musa/installation.md recorded the
-  # suite passing on S5000 on 2026-08-17, so this is a driver/toolkit/image
-  # regression on this runner, not a torch_fl defect. The -k deselects the four
-  # classes that exercise murand's seed-source / multi-device / distribution /
-  # dropout paths -- 37 items, 25 of them real failures -- while the 80-item
-  # TestRngReproducible still runs and stays green. Drop the -k line once murand
-  # is fixed; --tb=line stays to cap any future randperm assert diff.
-  - id: rng
-    name: Run unified RNG tests
-    platforms: [mthreads]
-    command: >-
-      python -m pytest tests/integration/ops/test_rng_dispatch.py
-      -m "main_ops and not flaggems"
-      -k "not TestRngSeedSource and not TestRngMultiDevice and not TestRngDistribution and not TestRngDropout"
-      -v -s --tb=line
 
   # Measured on the eight-device C550 host on 2026-09-15: 46 passed.
   #
@@ -480,10 +460,6 @@ steps:
   # csrc/CMakeLists.txt's tracer selection into the unavailable implementation, so
   # no device activity was registered and every trace carried CPU records only.
   # Measured on a 16x PPU-ZW810E host: 10 passed, 1 skipped, 1 xpassed.
-  #
-  # All 12 cases skip on MetaX: the suite's platform table gates them on "MetaX
-  # profiler trace export is currently unstable". The group is kept so the gate is
-  # exercised and its removal is what unblocks real coverage there.
   #
   # GCU and Kunlunxin withhold the group, and neither is waiting on this file:
   # GCU's TOPSPTI collects activities on S60 (229 for a three-iteration matmul
@@ -589,16 +565,8 @@ steps:
       python -m pytest tests/integration/test_qwen3_train.py --model "$MODEL_PATH"
       -v -s --tb=short
 
-  # Issue #366: the native RCCL bridge has to be inside the installed wheel. This
-  # group runs in the wheel-only workspace, so it is the completion bar stated in
-  # that issue -- an installed wheel reaches RCCL with no source checkout. It is
-  # named rather than left to a sweep because nothing else in this job touches the
-  # bridge, and a wheel that loses it fails nothing: the group falls through to
-  # host-staged gloo and keeps working. The assertions, including the one for the
-  # `PyInit` symbol that a wheel built without -DTORCH_EXTENSION_NAME=... silently
-  # gets wrong, are in the test.
   - id: native_comm_bridge
-    name: Native comm bridge
+    name: Hygon FlagCX collective
     platforms: [hygon]
     command: python -m pytest tests/integration/test_comm_native_bridge.py -v -s --tb=short
 
@@ -632,6 +600,24 @@ steps:
       --exclude-shared-cpu
       --retain tests/unit/test_startup_subprocess.py
       --retain tests/unit/test_vendor_libtorch_overlay.py
+
+  # #644: the Iluvatar non-inner reduction workaround wraps flag_gems entry
+  # points in Python, so its contract -- which calls take the path at all, which
+  # axis moves, `keepdim` round-trip, and that `*_out` bindings are left alone --
+  # is checked with torch alone: no device, no FlagGems build, no weights. That
+  # is why it runs on every platform rather than only where the wrapper is
+  # installed; a drift in it would be silent everywhere.
+  #
+  # Not in .github/workflows/agnostic-checks.yml: that job installs no torch by
+  # design, so a torch-backed file listed there is collected and skipped, which
+  # is not evidence. Not in `unit_tests_per_file` either: that group now names
+  # only dcu, and running the whole of tests/unit on Iluvatar still has
+  # unrelated failures (test_profiler_privateuse1 crashes, the ascend/gcu
+  # qwenimage rope files fail), so widening it belongs to the PR that triages
+  # those, not to this one.
+  - id: iluvatar_reduction_contract
+    name: Iluvatar reduction workaround contract
+    command: python -m pytest tests/unit/test_iluvatar_masked_reductions.py -v --tb=short
 
   - id: runtime_conformance
     name: Runtime conformance (hardware-agnostic)
@@ -746,7 +732,8 @@ steps:
     command: >-
       PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
       python -m pytest tests/integration/ops/test_native_metax_hosts.py
-      tests/integration/ops/test_native_metax_qwen_routes.py -v --tb=short
+      tests/integration/ops/test_native_metax_qwen_routes.py
+      tests/integration/ops/test_native_metax_indexing.py -v --tb=short
       --junitxml="$RUNNER_TEMP/torch-fl-native-host-evidence/conformance.xml"
 
   - id: native_source_hosts_hygon

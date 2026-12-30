@@ -1,0 +1,4 @@
+  TORCH_CHECK(!dtype.has_value() || *dtype == at::kFloat,
+              "s600ops: _safe_softmax only produces float32, got dtype ",
+              dtype.has_value() ? *dtype : at::kFloat);
+  return bpu::SoftmaxImpl(self, dim, false, /*safe=*/1, "$op");

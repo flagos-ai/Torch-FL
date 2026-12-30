@@ -161,6 +161,10 @@ def test_the_kernel_filter_reads_the_tree_the_table_names():
         "the filter needs the platform's own trees, resolved once"
     )
     assert "IN_LIST FLAGOS_PLATFORM_ATEN_DIRS" in filter_
+    vendor_dirs = re.search(r"set\(FLAGOS_ATEN_VENDOR_DIRS\s+([^)]+)\)", platforms)
+    assert vendor_dirs and "biren" in vendor_dirs.group(1).split(";"), (
+        "Biren suBLAS sources must be excluded for runtime-only and other vendor builds"
+    )
     assert 'string(REPLACE ";" "|"' in filter_, (
         "the off arm must turn the list into an alternation"
     )
@@ -197,3 +201,15 @@ def test_a_build_without_a_marker_removes_an_inherited_one():
     assert "install(SCRIPT" in body, (
         "a second install over an up-to-date build skips install(CODE)"
     )
+
+
+def test_profiler_headers_cannot_shadow_vendor_blas():
+    source = (REPO_ROOT / "csrc/CMakeLists.txt").read_text()
+    for variable in ("CUDA_OCCUPANCY_INCLUDE_DIR", "CUPTI_INCLUDE_DIR"):
+        path = re.escape("${" + variable + "}")
+        assert not re.search(r"target_include_directories\([^)]*" + path, source)
+        assert re.search(
+            r"set_property\(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY\s+"
+            r'INCLUDE_DIRECTORIES "' + path + '"',
+            source,
+        )

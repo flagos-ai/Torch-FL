@@ -65,7 +65,7 @@ struct AllocatorProxy final : c10::DeviceAllocator {
 
   void recordStream(const at::DataPtr& ptr, c10::Stream stream) override {
     if (CachingDeviceAllocator::is_enabled()) {
-      GetCachingAllocator()->record_stream(ptr, reinterpret_cast<Stream_t>(stream.id()));
+      GetCachingAllocator()->record_stream(ptr, stream);
     }
   }
 
