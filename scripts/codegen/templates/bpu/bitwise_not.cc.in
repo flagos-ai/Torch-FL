@@ -1,0 +1,16 @@
+  elem::CheckDevice(self, "$op");
+  TORCH_CHECK(elem::IsIntType(self.scalar_type()) ||
+                  elem::IsBoolType(self.scalar_type()),
+              "s600ops: bitwise_not expects integer/bool, got ",
+              self.scalar_type());
+  Tensor out = at::empty(self.sizes(), self.options());
+  const int64_t n = self.numel();
+  const auto shape = self.sizes().vec();
+  const auto es = elem::EffStrides(self, shape);
+  const bool bl = elem::IsBoolType(self.scalar_type());
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t os = elem::Offset(i, shape, es);
+    if (bl) elem::WriteB(out, i, !elem::ReadB(self, os));
+    else elem::WriteI(out, i, ~elem::ReadI(self, os));
+  }
+  return out;

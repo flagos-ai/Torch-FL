@@ -153,6 +153,7 @@ jobs:
           python3 scripts/codegen/codegen_native_foreach.py --check
           python3 scripts/codegen/codegen_metax_cat.py --check
           python3 scripts/codegen/codegen_cambricon.py --check
+          python3 scripts/codegen/codegen_biren.py --check
           # The Apple Metal (MPSGraph) operator layer. Reads only committed
           # sources (generated/register.inc to cross-check the op names) and
           # imports codegen_ops for the dispatcher naming, so --check needs no

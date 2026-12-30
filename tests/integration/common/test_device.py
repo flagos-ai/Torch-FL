@@ -30,6 +30,20 @@ DEVICE = "flagos:0"
 
 
 @pytest.mark.anyplatform
+def test_property_queries_preserve_current_device():
+    previous = torch_fl.flagos.current_device()
+    try:
+        for index in range(torch_fl.flagos.device_count()):
+            torch_fl.flagos.get_device_properties(index)
+            if torch_fl._platform.build_info().vendor == "hygon":
+                torch.cuda.get_device_properties(index)
+            assert torch_fl.flagos.current_device() == previous
+    finally:
+        if torch_fl.flagos.current_device() != previous:
+            torch_fl.flagos.set_device(previous)
+
+
+@pytest.mark.anyplatform
 def test_properties_name_is_a_nonempty_string():
     props = torch_fl.flagos.get_device_properties(0)
     assert isinstance(props.name, str)
@@ -72,3 +86,19 @@ def test_device_queries_inside_fullgraph_compile():
         tensor = torch.zeros(1, device=DEVICE)
         compiled = torch.compile(add_device_capability, backend="eager", fullgraph=True)
         torch.testing.assert_close(compiled(tensor), add_device_capability(tensor))
+
+
+@pytest.mark.anyplatform
+def test_properties_memory_uses_the_runtime_byte_unit():
+    # On MetaX, the CUDA facade queries MACA directly while the FlagOS
+    # properties object fills this field from the allocator already.
+    properties = (
+        torch.cuda.get_device_properties
+        if torch_fl._build_config.ACCELERATOR == "metax"
+        else torch_fl.flagos.get_device_properties
+    )
+    props = properties(0)
+    free, total = torch_fl.flagos.mem_get_info(0)
+    assert 0 <= free <= total
+    # The allocator may expose a quota below physical memory, but not more.
+    assert total <= props.total_memory

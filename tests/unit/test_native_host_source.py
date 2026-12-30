@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import types
 from contextlib import nullcontext
+from enum import Enum
 
 import pytest
 
@@ -41,30 +43,9 @@ def test_generated_hosts_omit_debug_data_only_in_compact_ci(monkeypatch, compact
     assert compiled.extra_compile_args == expected
 
 
-@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
-@pytest.mark.parametrize("entry_method", ["prepare", "run"])
-def test_native_warmup_passes_serializable_grid_metadata(
-    monkeypatch, grid_kind, entry_method
-):
-    expected = (3, 1, 1)
-    launches = []
-    prepared = False
-    result = object()
-
-    def prepare(*_):
-        nonlocal prepared
-        prepared = True
-
-    def launch(*_):
-        if not prepared:
-            return b"compile"
-        launches.append(result)
-        return result
-
-    cache = types.SimpleNamespace(
-        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
-    )
-    launcher = types.SimpleNamespace(KernelCache=lambda *_: cache)
+@pytest.fixture
+def native_kernel_runtime(monkeypatch):
+    launcher = types.SimpleNamespace(KernelCache=lambda *_: None)
     core = types.SimpleNamespace(_get_device=lambda: 0, _get_device_count=lambda: 1)
     monkeypatch.setitem(
         sys.modules, "fg_aot", types.SimpleNamespace(_launcher=launcher)
@@ -83,6 +64,34 @@ def test_native_warmup_passes_serializable_grid_metadata(
     )
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
+    return runtime
+
+
+@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
+@pytest.mark.parametrize("entry_method", ["prepare", "run"])
+def test_native_warmup_passes_serializable_grid_metadata(
+    native_kernel_runtime, grid_kind, entry_method
+):
+    runtime = native_kernel_runtime
+    expected = (3, 1, 1)
+    launches = []
+    prepared = False
+    result = object()
+
+    def prepare(*_):
+        nonlocal prepared
+        prepared = True
+
+    def launch(*_):
+        if not prepared:
+            return b"compile"
+        launches.append(result)
+        return result
+
+    cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
+    )
+    runtime._launcher.KernelCache = lambda *_: cache
     calls = []
 
     def compile_only(**options):
@@ -111,6 +120,136 @@ def test_native_warmup_passes_serializable_grid_metadata(
         assert kernel.prepare_native(grid=grid)
         assert not launches
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("single", 64),
+        ("cached", 128),
+        ("cache_miss", None),
+        ("config_hook", None),
+        ("tuner_hook", None),
+        ("other_vendor", None),
+    ],
+)
+def test_nvidia_plain_autotuner_reuses_only_known_configs(
+    monkeypatch, native_kernel_runtime, scenario, expected
+):
+    runtime = native_kernel_runtime
+    vendor = "metax" if scenario == "other_vendor" else "nvidia"
+    runtime._launcher.backend_contract = lambda: {"vendor": vendor}
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.flagtune.inference", None)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=None)
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+
+    tuner = sys.modules["triton.runtime"].Autotuner()
+    tuner.arg_names = ("input", "N", "BLOCK_SIZE")
+    tuner.keys = ["N"]
+    first = types.SimpleNamespace(tile=64, pre_hook=None)
+    second = types.SimpleNamespace(
+        tile=128, pre_hook=(lambda _: None) if scenario == "config_hook" else None
+    )
+    tuner.configs = [first] if scenario == "single" else [first, second]
+    tuner.cache = {
+        (113, "torch.float32"): first,
+        (113, "torch.bfloat16"): second,
+    }
+    tuner.user_defined_pre_hook = scenario == "tuner_hook"
+    width = 127 if scenario == "cache_miss" else 113
+    tensor = types.SimpleNamespace(dtype="torch.bfloat16")
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names, jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = runtime.KernelEntry(entry, entry)
+
+    config = kernel.autotuner_config(tuner, (tensor,), {"N": width, "grid": (1,)})
+    assert getattr(config, "tile", None) == expected
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_flagtune_inference_candidates(native_kernel_runtime, monkeypatch, count):
+    mode = Enum("TuningMode", "DEFAULT COST_MODEL")
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (sys.modules["triton.runtime"].Autotuner,), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=mode)
+    )
+    tuner = libentry.LibTuner()
+    tuner.arg_names = ("x", "N")
+    tuner.configs = []
+    tuner.cache = {}
+    tuner.get_key = lambda named: named["N"]
+    tuner._flagtune_op_name = "mm"
+    tuner._flagtune_mode = mode.DEFAULT
+    args, options = (object(),), {"N": 32, "grid": (1,), "warmup": False}
+    configs = [
+        types.SimpleNamespace(
+            pre_hook=None, kwargs={"BLOCK": 32}, all_kwargs=lambda: {"BLOCK": 32}
+        )
+        for _ in range(count)
+    ]
+    lock = threading.Lock()
+    calls = []
+
+    def apply(device, values, kwargs):
+        assert (device, values, kwargs) == (0, args, options)
+        # The published LibEntry takes this same non-reentrant lock.
+        assert lock.acquire(blocking=False), "recursive FlagTune entry lock"
+        try:
+            calls.append("tune")
+            tuner._flagtune_mode = mode.COST_MODEL
+        finally:
+            lock.release()
+
+    def candidates(wrapper, op, kwargs):
+        assert (wrapper, op, kwargs) == (tuner, "mm", options)
+        if not configs:
+            raise RuntimeError("empty candidate domain")
+        return configs
+
+    model = types.SimpleNamespace(runtime_candidates=candidates)
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.flagtune.inference",
+        types.SimpleNamespace(cost_model=model),
+    )
+
+    def compile_only(*values, **kwargs):
+        assert lock.locked() and kwargs["warmup"] and kwargs["BLOCK"] == 32
+        calls.append("compile")
+        return types.SimpleNamespace(run=None, function=None, packed_metadata=None)
+
+    tuner.fn = types.SimpleNamespace(params=(), run=compile_only)
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names,
+        jit_function=tuner.fn,
+        fn=tuner,
+        lock=lock,
+        _has_flagtune_tuner=True,
+        _apply_flagtune=apply,
+    )
+    kernel = native_kernel_runtime.KernelEntry(
+        entry, entry, permit_single_config=True, compile_before_enqueue=True
+    )
+    kernel.native_cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"cold", prepare=lambda *_: calls.append("cache")
+    )
+    assert kernel.prepare_native(*args, **options) is (count == 1)
+    assert calls == (["tune", "compile", "cache"] if count == 1 else ["tune"])
+    calls.clear()
+    kernel.native_cache.missing_key = lambda *_: None
+    assert kernel.prepare_native(*args, **options)
+    assert calls == []
 
 
 @pytest.mark.parametrize("accelerator", ["metax", "cuda", "ascend"])
@@ -185,6 +324,9 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     (package / "_build_config.py").write_text(
         f"ACCELERATOR = {accelerator!r}\nKERNELS = ('flaggems',)\n"
     )
+    (package / "_cann_version.py").write_text(
+        (SOURCE.parents[1] / "_cann_version.py").read_text()
+    )
     (backend / "__init__.py").write_text("")
     (backend / "vendor_cohort.py").write_text(
         (SOURCE.parent / "vendor_cohort.py").read_text()
@@ -207,6 +349,7 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     )
     (tmp_path / "torch.py").write_text(
         "from types import SimpleNamespace\n"
+        "library = SimpleNamespace(custom_op=None)\n"
         "__version__ = '2.10.0+cpu'\n"
         "version = SimpleNamespace(git_version='test-revision')\n"
         "def compiled_with_cxx11_abi(): return True\n"
@@ -250,6 +393,133 @@ def source_module(tmp_path, monkeypatch):
     package.runtime = types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "fg_aot", package)
     return load
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_tensorview_host_binds_device_kernel(source_module, enabled):
+    original = source_module(f"""
+HAS_TENSORVIEW = {enabled}
+if HAS_TENSORVIEW:
+    kernel = object()
+    def helper():
+        return kernel()
+
+def invoke():
+    return helper() if HAS_TENSORVIEW else None
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    assert ("helper" in generated) == enabled
+    generated["_bind"](
+        lambda value: (lambda: 42) if enabled and value is original.kernel else value
+    )
+    assert generated["invoke"]() == (42 if enabled else None)
+
+
+def test_metadata_hook_scan_skips_assigned_lambda(source_module):
+    path = SOURCE.parent / "compiler" / "hooks.py"
+    spec = importlib.util.spec_from_file_location("metadata_hooks", path)
+    hooks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hooks)
+    original = source_module("""
+_NOOP_HOOK = lambda *args, **kwargs: None
+
+def update(values):
+    values["x"].block_shape = [16]
+""")
+    with pytest.raises(NotImplementedError):
+        hooks.compile_hook(original._NOOP_HOOK, "MetadataHook0")
+    code, writes = hooks.compile_hook(original.update, "MetadataHook0")
+    assert writes == ["x"]
+    assert 'Descriptor(values.at("x"))' in code
+
+
+def test_cached_tile_heuristic_is_compiled(source_module):
+    original = source_module(
+        """
+import functools
+@functools.lru_cache(maxsize=1024)
+def heuristics_for_tile_size(max_tile_size, *sizes):
+    return min(max_tile_size, *sizes)
+""",
+        "flag_gems.utils.shape_utils",
+    )
+    source, record = build.source_module(original, "fg_aot")
+    assert "heuristics_for_tile_size" in record["functions"]
+    generated = {}
+    exec(source, generated)
+    heuristic = generated["heuristics_for_tile_size"]
+    assert heuristic(128, 64) == heuristic(128, 64) == 64
+    assert heuristic.cache_info().hits == 1
+
+
+def test_native_host_cython_argument_and_tuple_choices(source_module):
+    original = source_module("""
+def _empty(size_t):
+    blocks = (256, 512, 1024) if size_t else (1024,)
+    return blocks
+
+def _prepare_c_launch(double):
+    tile = (64, 32) if double else 32
+    return tile
+
+def _launch(src, dst, signed, s_re, s_im):
+    return signed, s_re, s_im
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    assert "def _empty(size_t)" not in source
+    assert "def _prepare_c_launch(double)" not in source
+    assert "def _launch(src, dst, _signed, s_re, s_im)" in source
+    for enabled in (False, True):
+        args = (None, None, enabled, 1.0, -1.0)
+        assert generated["_launch"](*args) == original._launch(*args)
+        assert generated["_empty"](enabled) == original._empty(enabled)
+        assert generated["_prepare_c_launch"](enabled) == original._prepare_c_launch(
+            enabled
+        )
+
+
+def test_unequal_tuple_choices_in_generator(source_module):
+    original = source_module("""
+def choose(M, is_fp32):
+    return next((m for m in ((128, 64, 32, 16, 8, 4) if not is_fp32 else (32, 16, 64, 8, 4)) if M % m == 0), None)
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.IfExp):
+            assert not (
+                isinstance(node.body, ast.Tuple)
+                and isinstance(node.orelse, ast.Tuple)
+                and len(node.body.elts) != len(node.orelse.elts)
+            )
+    for size in (128, 64, 12, 7):
+        for fp32 in (False, True):
+            assert generated["choose"](size, fp32) == original.choose(size, fp32)
+
+
+def test_dynamic_slice_unpack_preserves_arity(source_module):
+    original = source_module("""
+def host(values, dim):
+    minimum, maximum = values[2 * dim:2 * dim + 2]
+    return minimum, maximum
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    assignment = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Tuple)
+    )
+    assert not isinstance(assignment.value, ast.Subscript)
+    generated = {}
+    exec(source, generated)
+    assert generated["host"]([0, 1, 2, 3], 1) == (2, 3)
+    with pytest.raises(ValueError):
+        generated["host"]([0, 1, 2], 1)
 
 
 def test_source_manifest_records_published_line_endings(source_module):
@@ -455,6 +725,68 @@ def copy_(value):
     generated["_bind"](lambda value: value)
     assert generated["copy_"](None) is original.device_copy
     assert len(original.decorations) == 1
+
+
+@pytest.mark.parametrize(
+    "vendor,major,hygon_provider,one_dim,fixed,tiles",
+    [
+        ("hygon", 9, False, False, 0, (2, 4, 16)),
+        ("hygon", 9, True, False, 0, (2, 4, 16)),
+        ("hygon", 9, True, True, 64, (64,)),
+        ("nvidia", 8, False, False, 0, (2, 4, 16)),
+        ("nvidia", 9, False, False, 64, (1, 1, 64)),
+        ("nvidia", 9, False, True, 1024, (1024,)),
+    ],
+)
+def test_pointwise_fill_tiles_match_kernel_rank(
+    native_kernel_runtime, vendor, major, hygon_provider, one_dim, fixed, tiles
+):
+    runtime = native_kernel_runtime
+    runtime._launcher.backend_contract = lambda: {"vendor": vendor}
+    runtime.torch.device = types.SimpleNamespace
+    runtime._C._exchangeDevice = lambda index: None
+    runtime._C._set_device = lambda index: None
+    runtime._pointwise_helpers = (
+        lambda budget, *shape: (2, 4, 16),
+        lambda size: 4,
+        None,
+        None,
+        lambda schema: False,
+        major,
+    )
+
+    def schedule(*args, fill_tile):
+        assert fill_tile == fixed
+        return lambda args, kwargs: None
+
+    runtime._launcher.PointwiseSchedule = schedule
+    owner = types.SimpleNamespace(
+        _scalar_fn=types.SimpleNamespace(__name__="fill_scalar_func"),
+        _native_pointwise_hygon=hygon_provider,
+        fx=types.SimpleNamespace(
+            num_output_tensors=lambda: 1, is_tensor=lambda i: i == 0
+        ),
+        config=types.SimpleNamespace(
+            prefer_block_pointer=False,
+            prefer_1d_tile=one_dim,
+            max_tile_size=1024,
+            max_grid_size=(65535,),
+        ),
+    )
+    tensor = types.SimpleNamespace(
+        shape=(3, 5, 66),
+        numel=lambda: 990,
+        stride=lambda: (660, 132, 2),
+        device=types.SimpleNamespace(index=0),
+    )
+    launch = {}
+    kernel = types.SimpleNamespace(run=lambda *args, **kwargs: launch.update(kwargs))
+    overload = runtime.PointwiseOverload(owner, 3, kernel)
+    assert overload(tensor, 0, out0=tensor) is tensor
+    keys = ["tile_size"] if one_dim else [f"tile_size{i}" for i in range(3)]
+    assert {k: v for k, v in launch.items() if k.startswith("tile_size")} == dict(
+        zip(keys, tiles)
+    )
 
 
 def test_vendor_pointwise_cache_accepts_the_published_config_without_balance_grid():
@@ -866,3 +1198,127 @@ def host(size):
     assert generated["host"](7) == 21
     assert ("Helper" in record["functions"]) == wheel_origin
     assert calls == ([0, 7] if wheel_origin else [])
+
+
+@pytest.mark.parametrize("family", ["index", "nonzero", "gather"])
+def test_metax_generated_indexing_hosts_bind_the_expected_rank_keys(tmp_path, family):
+    import io
+
+    seen = {}
+
+    def generate(inputs, wrapper, kernel, buffer):
+        if family == "index":
+            value, indices = inputs
+            key = f"inp_rank_{value.ndim}_indices_len_{len(indices)}_index_rank_{indices[0].ndim}"
+        elif family == "nonzero":
+            key = str(inputs[4])
+        else:
+            key = str(inputs[0].ndim)
+        assert key not in seen
+        seen[key] = kernel
+        buffer.write(f"def {wrapper}():\n    return {kernel!r}\n")
+        return buffer
+
+    provider = types.SimpleNamespace(generate_code=generate, IndentedBuffer=io.StringIO)
+    args = provider, f"test_metax_staged_{family}", tmp_path
+    if family == "index":
+        modules, ranks = build.stage_index_modules(*args)
+        expected = {
+            f"inp_rank_{n}_indices_len_{count}_index_rank_{rank}"
+            for n in range(1, 6)
+            for count in range(1, n + 1)
+            for rank in (1, 2)
+        }
+    elif family == "nonzero":
+        modules, ranks = build.stage_nonzero_modules(*args)
+        expected = {str(n) for n in range(1, 6)}
+    else:
+        modules, ranks = build.stage_rank_modules(*args, family)
+        expected = {str(n) for n in range(1, 9)}
+    try:
+        assert ranks.keys() == expected
+        for key, name in ranks.items():
+            assert getattr(modules[name], f"_{family}_wrapper")() == seen[key]
+    finally:
+        for name in modules:
+            sys.modules.pop(name, None)
+
+
+def test_typed_host_checks_optional_tensor_lists():
+    torch = pytest.importorskip("torch")
+    # Load only the type emitter, without importing the hardware FlagGems package.
+    path = SOURCE.parent / "compiler/bundle.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "argument_check"
+    ]
+    namespace = {}
+    exec(compile(tree, str(path), "exec"), namespace)
+    check = namespace["argument_check"]
+    for arg, expected in (
+        ("Tensor?[]", "isOptionalTensorList"),
+        ("Tensor[]", "isTensorList"),
+        ("int[]", "isIntList"),
+    ):
+        schema = torch._C.parse_schema(f"test({arg} indices) -> Tensor")
+        assert check(schema.arguments[0].type, "a0") == f"a0.{expected}()"
+    with pytest.raises(KeyError):
+        check(
+            torch._C.parse_schema("test(int?[] indices) -> Tensor").arguments[0].type,
+            "a0",
+        )
+
+
+@pytest.mark.parametrize("root", ["_hygon", "flag_gems.runtime.backend._hygon"])
+def test_hygon_bmm_binds_relative_kernel_modules(root, tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "host_loader", SOURCE.with_name("load.py")
+    )
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    runtime = types.SimpleNamespace(
+        device=types.SimpleNamespace(vendor_name="hygon"), torch_device_fn=object()
+    )
+    gems = types.ModuleType("flag_gems")
+    gems.runtime = runtime
+    monkeypatch.setitem(sys.modules, "flag_gems", gems)
+    monkeypatch.setitem(sys.modules, "flag_gems.runtime", runtime)
+    for name in ("flag_gems.utils.pointwise_dynamic", "triton"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+
+    def module(suffix, source):
+        name = f"{root}.ops.bmm.{suffix}"
+        path = tmp_path / f"{suffix}.py"
+        path.write_text(source)
+        result = types.ModuleType(name)
+        result.__file__ = str(path)
+        monkeypatch.setitem(sys.modules, name, result)
+        exec(compile(source, str(path), "exec"), vars(result))
+        return result
+
+    regular = module(
+        "regular",
+        "REGULAR_KERNELS = {0: 'original'}\ndef launch_regular(): return REGULAR_KERNELS[0]\n",
+    )
+    provider = module("bmm", "def host(): return regular.launch_regular()\n")
+    provider.regular = regular
+    provider.unrelated = types.ModuleType("unrelated.regular")
+    modules = build.collect_modules([provider.host])
+    assert set(modules) == {provider.__name__, regular.__name__}
+    compiled = types.ModuleType("compiled_regular")
+    monkeypatch.setitem(sys.modules, "fg_aot", types.SimpleNamespace(runtime=runtime))
+    source, record = build.source_module(regular, "fg_aot", modules)
+    exec(source, vars(compiled))
+    compiled._bind(
+        lambda value: {0: "bound"} if value is regular.REGULAR_KERNELS else value
+    )
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.objects = {}
+    hosts.modules = {regular.__name__: compiled}
+    hosts.manifest = {"modules": {regular.__name__: record}}
+    resolved = hosts.resolve(regular)
+    assert resolved.launch_regular() == "bound"
+    assert hosts.resolve(regular) is resolved
+    assert regular.launch_regular() == "original"

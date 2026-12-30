@@ -384,6 +384,7 @@ typedef int (*GwsFunc)(...);
 
 inline void RecordNativeEnqueue(aclrtStream stream) {
 #if defined(FLAGOS_NATIVE_HOSTS)
+  CountAclnnEnqueue();
   ::flagos::native_host::EnqueueTrace::record(reinterpret_cast<uintptr_t>(stream), true);
 #endif
 }

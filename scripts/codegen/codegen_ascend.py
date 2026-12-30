@@ -80,7 +80,7 @@ from pathlib import Path
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ascend_nz import SOURCE as NZ_SOURCE  # noqa: E402
-from codegen_ops import schema_to_cpp_name  # noqa: E402
+from codegen_ops import index_add_out_template, schema_to_cpp_name  # noqa: E402
 from ascend_complex import HELPERS as COMPLEX_HELPERS, branch as complex_branch  # noqa: E402
 from ascend_linalg import HELPERS as LINALG_HELPERS, TEMPLATES as LINALG_TEMPLATES  # noqa: E402
 
@@ -246,6 +246,7 @@ OPS = {
     "all.out": ("all_out", "All"),
     # ---- cumsum: (Tensor, int64_t dim, optional<ScalarType> dtype) ----
     "cumsum": ("cumsum", None),
+    "repeat_interleave.Tensor": ("repeat_interleave_tensor", "RepeatInterleave"),
     # ---- cumprod: like cumsum but aclnn takes dim as aclScalar*, not int64_t ----
     "cumprod": ("cumprod", None),
     # ---- unary_bool: (Tensor) -> bool out ----
@@ -325,6 +326,7 @@ OPS = {
     "aminmax": ("aminmax", "Aminmax"),
     # ---- prod: (Tensor, optional dtype) -> scalar ----
     "prod": ("prod", "Prod"),
+    "prod.int_out": ("prod_int_out", "ProdDim"),
     # ---- gemm family (cubeMathType) ----
     # mm/bmm: functional + .out variants. aclnn mm=aclnnMm, bmm=aclnnBatchMatMul.
     #   The .out variant is a generic codegen capability (any op whose .out kernel
@@ -381,6 +383,7 @@ OPS = {
     "masked_fill.Tensor": ("masked_fill_tensor", "InplaceMaskedFillTensor"),
     "gather": ("gather", "Gather"),
     "index_select": ("index_select", "IndexSelect"),
+    "index_add.out": ("index_add_out", "Scatter"),
     "index_copy.out": ("index_copy_out", "InplaceIndexCopy"),
     "scatter_add.out": ("scatter_add_out", "Scatter"),
     "nonzero": ("nonzero", "Nonzero"),
@@ -432,7 +435,7 @@ OPS = {
     "cosh_": ("inplace_unary", "InplaceCosh"),
     "erf_": ("inplace_unary", "InplaceErf"),
     "erfc_": ("inplace_unary", "InplaceErfc"),
-    "erfinv_": ("inplace_unary", "InplaceErfinv"),
+    "erfinv_": ("inplace_erfinv", "InplaceErfinv"),
     "exp_": ("inplace_unary", "InplaceExp"),
     "exp2_": ("inplace_unary", "InplaceExp2"),
     "expm1_": ("inplace_unary", "InplaceExpm1"),
@@ -504,6 +507,7 @@ OPS = {
         "inplace_masked_fill_tensor",
         "InplaceMaskedFillTensor",
     ),
+    "masked_scatter_": ("inplace_masked_scatter", "InplaceMaskedScatter"),
     # ---- clamp: the in-place spellings plus the two missing out-of-place
     # Tensor-bound siblings. CANN's in-place coverage is asymmetric here
     # (ClampMax yes / ClampMin no, both Tensor forms yes / neither Scalar form
@@ -955,26 +959,17 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other) {{
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
-# Shared dim-normalization + reduced-shape prologue for reduce categories.
-# Mirrors the handwritten sum.cc: negative dims are wrapped to [0,ndim); an
-# empty dim list means "reduce all"; the output shape drops (or, with keepdim,
-# sets to 1) each reduced dim. Dims are erased high-to-low so earlier erases do
-# not shift later indices.
+# Validate amin/amax axes before indexing shapes or launching ACLNN.
 _REDUCE_DIMS_PROLOGUE = """\
   namespace ascend = at::native::flagos::ascend;
-  int64_t ndim = self.dim();
+  if (self.numel() == 0) at::native::zero_numel_check_dims(self, dim, "{cpu_op}()");
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {{
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  }} else {{
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }}
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {{
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
+  for (int64_t d = 0; d < self.dim(); ++d) {{
+    if (axes[d]) norm_dims.push_back(d);
   }}
 """
 
@@ -1083,6 +1078,54 @@ at::Tensor {kernel}(const at::Tensor& self, int64_t dim, ::std::optional<at::Sca
   aclDataType acl_dtype = ascend::ToAclDataType(out_dtype);
 
   EXEC_ASCEND_CMD({aclnn}, acl_self.get(), d, acl_dtype, acl_out.get());
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+T_REPEAT_INTERLEAVE_TENSOR = """\
+at::Tensor {kernel}(const at::Tensor& repeats, std::optional<int64_t> output_size) {{
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
+  const auto size = repeats.numel();
+  if (!size) return at::empty({{0}}, repeats.options());
+  const auto dtype = repeats.scalar_type();
+  TORCH_CHECK(dtype == at::kInt || dtype == at::kLong,
+              "repeat_interleave expects int32 or int64 repeats");
+  if (!ascend::IsAtlasA2A3OrAscend950()) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::repeat_interleave_Tensor>::call(
+        repeats, output_size);
+  }}
+
+  int64_t length;
+  if (size == 1) {{
+    length = repeats.item<int64_t>();
+    TORCH_CHECK(length >= 0, "repeat_interleave: repeats can not be negative");
+  }} else {{
+    // ACLNN requires valid counts and a correctly sized output. Check that
+    // prefix sums never decrease, which detects negative counts and overflow.
+    // Read only scalar metadata from the device in one transfer.
+    const auto prefix = at::cumsum(repeats, 0, at::kLong);
+    const auto decreasing = at::lt(prefix.slice(0, 1), prefix.slice(0, 0, size - 1));
+    const auto decreases = at::sum(decreasing, at::IntArrayRef{{0}}, false, at::kLong);
+    const auto metadata = at::stack({{prefix.select(0, 0), prefix.select(0, -1), decreases}}).cpu();
+    const auto* values = metadata.const_data_ptr<int64_t>();
+    TORCH_CHECK(values[0] >= 0 && values[2] == 0,
+                "repeat_interleave: repeats can not be negative or overflow int64");
+    length = values[1];
+  }}
+  TORCH_CHECK(!output_size || *output_size == length, "allocated size does not match required size");
+  if (!length) return at::empty({{0}}, repeats.options());
+  if (size == 1) return at::zeros({{length}}, repeats.options());
+
+  const auto indices = arange_dispatcher.DispatchBackend(
+      Backend::kAscend, at::Scalar(size), dtype, repeats.layout(), repeats.device(), false);
+  auto out = at::empty({{length}}, repeats.options());
+  ascend::AclTensorWrapper acl_indices(indices), acl_repeats(repeats), acl_out(out);
+  EXEC_ASCEND_CMD_SIG({aclnn},
+      (const aclTensor*, const aclTensor*, int64_t, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_indices.get(), acl_repeats.get(), length, acl_out.acl_tensor);
   return out;
 }}
 
@@ -1546,6 +1589,15 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat1, const at::Te
       mat1.scalar_type() != mat2.scalar_type()) {{
     auto cpu_result = at::{cpu_op}(self.cpu(), mat1.cpu(), mat2.cpu(), beta, alpha);
     return ascend::MoveCpuResultToDevice(std::move(cpu_result), mat1);
+  }}
+  // Scaled ACLNN addmm rounds the product before adding the bias in low
+  // precision. Keep the ordinary linear path and FP16-only devices unchanged.
+  const auto dtype = mat1.scalar_type();
+  if ((dtype == at::kHalf || dtype == at::kBFloat16) && self.scalar_type() == dtype &&
+      (!alpha.equal(1) || (!beta.equal(1) && !beta.equal(0))) &&
+      ascend::IsMatmulDtypeSupported(at::kFloat)) {{
+    return {kernel}(self.to(at::kFloat), mat1.to(at::kFloat), mat2.to(at::kFloat),
+                    beta, alpha).to(dtype);
   }}
   std::vector<int64_t> out_shape = {{mat1.size(0), mat2.size(1)}};
   auto out = ascend::OpPreparation::apply_tensor_without_format(out_shape, self.options());
@@ -2444,14 +2496,15 @@ at::Tensor {kernel}(const at::Tensor& self, ::std::optional<at::ScalarType> dtyp
     .layout(layout.value_or(self.layout()))
     .device(device.value_or(self.device()))
     .pinned_memory(pin_memory.value_or(false));
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
+  auto fmt = memory_format.value_or(at::MemoryFormat::Preserve);
   // Preserve replicates self's strides when it can; see T_EMPTY_LIKE for why
   // suggest_memory_format() is not a valid stand-in.
   auto result = (fmt == at::MemoryFormat::Preserve && self.is_non_overlapping_and_dense())
     ? at::empty_strided(self.sizes(), self.strides(), options)
     : at::empty(self.sizes(), options,
                 fmt == at::MemoryFormat::Preserve ? self.suggest_memory_format() : fmt);
-  result.zero_();
+  // Use the Ascend scalar fill so compilation cannot re-enter FlagGems zero_.
+  result.fill_(0);
   return result;
 }}
 
@@ -3227,6 +3280,39 @@ at::Tensor {kernel}(const at::Tensor& self, std::optional<at::ScalarType> dtype)
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
+T_PROD_INT_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, bool keepdim,
+                     std::optional<at::ScalarType> dtype, at::Tensor& out) {{
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype = at::native::get_dtype_from_result(out, dtype);
+  TORCH_CHECK(out.scalar_type() == out_dtype, "prod expected out tensor to have dtype ",
+              out_dtype, ", but got ", out.scalar_type());
+  TORCH_CHECK(out.device() == self.device(), "prod expects out on the input device");
+  if (self.dim() > 8) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::prod_int_out>::call(
+        self, dim, keepdim, dtype, out);
+  }}
+
+  const auto shape = at::meta::get_reduction_shape(self, {{axis}}, keepdim);
+  auto input = self.to(out_dtype);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(1);
+  if (!input.dim()) return out.copy_(input);
+
+  ascend::AclTensorWrapper acl_in(input), acl_out(out);
+  EXEC_ASCEND_CMD_SIG({aclnn},
+      (const aclTensor*, int64_t, bool, aclDataType, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_in.get(), axis, keepdim, ascend::ToAclDataType(out_dtype), acl_out.acl_tensor);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
 # reduce_minmax_all: max(self) / min(self) -> 0-d tensor over ALL elements.
 #   aclnn<Max/Min>(self, out); out keeps self's dtype. transformers' generate()
 #   loop calls unfinished_sequences.max() to test the stop condition.
@@ -3703,6 +3789,11 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_INPLACE_ADD_TENSOR = """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {{
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }}
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());
@@ -3849,6 +3940,29 @@ at::Tensor& {kernel}(at::Tensor& self) {{
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
+T_INPLACE_ERFINV = """\
+at::Tensor& {kernel}(at::Tensor& self) {{
+  namespace ascend = at::native::flagos::ascend;
+  const bool refine = self.scalar_type() == at::kFloat && self.numel() != 0;
+  auto result = refine ? self.clone(at::MemoryFormat::Contiguous) : self;
+  ascend::AclTensorWrapper acl_result(result);
+  EXEC_ASCEND_CMD({aclnn}, const_cast<aclTensor*>(acl_result.get()));
+  if (!refine) return self;
+
+  // One Newton step on erfc(|y|) = 1 - |x| avoids cancellation near +/-1.
+  // Keep ACLNN's central values, signed zeros, infinities and domain errors.
+  auto x = at::abs(self);
+  auto tail = (x > 0.75) & (x < 1.0);
+  auto y = at::where(tail, result, at::zeros_like(result));
+  auto residual = at::erfc(at::abs(y)) - (1.0 - x);
+  constexpr double sqrt_pi_over_two = 0.886226925452758;
+  auto step = residual * sqrt_pi_over_two * at::exp(y * y);
+  return self.copy_(at::where(tail, at::where(y < 0, y - step, y + step), result));
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
 # inplace_unary_scalar: (self&, Scalar) -> self&. aclnnInplace<Name>(selfRef, s).
 #   Covers eq_/ne_/lt_/gt_/le_/ge_.Scalar, clamp_max_, celu_, leaky_relu_,
 #   fmod_.Scalar, div_.Scalar, bitwise_*_.Scalar.
@@ -3986,6 +4100,48 @@ at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& mask, const at::Tensor&
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
+T_INPLACE_MASKED_SCATTER = """\
+at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& mask, const at::Tensor& source) {{
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(self.device() == mask.device() && self.device() == source.device(),
+              "masked_scatter_ expects all tensors on the same device");
+  TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ only supports boolean masks");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type(),
+              "masked_scatter_ expects self and source to have the same dtype");
+  at::assert_no_internal_overlap(self);
+  const auto expanded_mask = at::expand_inplace(self, mask, "masked_scatter_");
+  if (!self.numel()) return self;
+
+  // CANN's in-place kernel is available on Atlas A2/A3 and Ascend 950.
+  // Preserve the existing fallback for complex and overlapping operands.
+  if (!ascend::IsAtlasA2A3OrAscend950() || self.is_complex() ||
+      (self.is_alias_of(mask) && at::get_overlap_status(self, mask) != at::MemOverlapStatus::No) ||
+      (self.is_alias_of(source) && at::get_overlap_status(self, source) != at::MemOverlapStatus::No)) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::masked_scatter_>::call(
+        self, mask, source);
+  }}
+  auto contiguous_mask = (mask.dim() ? mask : mask.unsqueeze(0)).contiguous();
+  if (source.numel() < self.numel()) {{
+    const auto broadcast_factor = expanded_mask->numel() / contiguous_mask.numel();
+    const auto count = at::sum(
+        contiguous_mask.view({{-1}}), at::IntArrayRef{{0}}, false, at::kLong)
+        .item<int64_t>() * broadcast_factor;
+    TORCH_CHECK(count <= source.numel(), "Number of elements of source < number of ones in mask");
+    if (!count) return self;
+  }}
+
+  auto destination = self.dim() ? self : self.unsqueeze(0);
+  auto values = source.contiguous().view({{-1}});
+  ascend::AclTensorWrapper acl_self(destination), acl_mask(contiguous_mask), acl_src(values);
+  EXEC_ASCEND_CMD_SIG({aclnn},
+      (aclTensor*, const aclTensor*, const aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_self.acl_tensor, acl_mask.get(), acl_src.get());
+  return self;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
 # --------------------------------------------------------------------------
 # clamp in-place family.
 #
@@ -4007,6 +4163,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_INPLACE_CLAMP = """\
 at::Tensor& {kernel}(at::Tensor& self, const ::std::optional<at::Scalar>& min, const ::std::optional<at::Scalar>& max) {{
   namespace ascend = at::native::flagos::ascend;
+  at::assert_no_internal_overlap(self);
   auto tmp = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
 
@@ -4037,6 +4194,9 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_INPLACE_CLAMP_TENSOR = """\
 at::Tensor& {kernel}(at::Tensor& self, const ::std::optional<at::Tensor>& min, const ::std::optional<at::Tensor>& max) {{
   namespace ascend = at::native::flagos::ascend;
+  at::assert_no_internal_overlap(self);
+  if (min) at::assert_no_partial_overlap(self, *min);
+  if (max) at::assert_no_partial_overlap(self, *max);
   auto tmp = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
   auto coerce = [&](const ::std::optional<at::Tensor>& t) {{
@@ -4069,6 +4229,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_INPLACE_CLAMP_BOUND = """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Scalar& bound) {{
   namespace ascend = at::native::flagos::ascend;
+  at::assert_no_internal_overlap(self);
   auto tmp = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
 
@@ -4457,6 +4618,8 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_CONSTANT_PAD_ND = """\
 at::Tensor {kernel}(const at::Tensor& self, at::IntArrayRef pad, const at::Scalar& value) {{
   namespace ascend = at::native::flagos::ascend;
+  // The ATen composite uses device fill and copy without an ACL complex descriptor.
+  if (self.is_complex()) return at::native::constant_pad_nd(self, pad, value);
   auto input_sizes = self.sizes().vec();
   auto ndim = input_sizes.size();
   auto pad_size = pad.size();
@@ -5055,6 +5218,7 @@ CATEGORIES = {
     "reduce_dim_bool": T_REDUCE_DIM_BOOL,
     "all_out": T_ALL_OUT,
     "cumsum": T_CUMSUM,
+    "repeat_interleave_tensor": T_REPEAT_INTERLEAVE_TENSOR,
     "cumprod": T_CUMPROD,
     "unary_bool": T_UNARY_BOOL,
     "isneginf_out": T_ISNEGINF_OUT,
@@ -5073,6 +5237,7 @@ CATEGORIES = {
     "cummax_cummin": T_CUMMAX_CUMMIN,
     "aminmax": T_AMINMAX,
     "prod": T_PROD,
+    "prod_int_out": T_PROD_INT_OUT,
     "gemm_addmm": T_GEMM_ADDMM,
     "gemm_baddbmm": T_GEMM_BADDBMM,
     "gemm_addmv": T_GEMM_ADDMV,
@@ -5122,6 +5287,11 @@ CATEGORIES = {
     "masked_fill_tensor": T_MASKED_FILL_TENSOR,
     "gather": T_GATHER,
     "index_select": T_INDEX_SELECT,
+    "index_add_out": index_add_out_template(
+        "kAscend",
+        "auto result = at::empty(input.sizes(), input.options());\n"
+        "  at::scatter_add_out(result, input, axis, indices, updates);",
+    ),
     "index_copy_out": T_INDEX_COPY_OUT,
     "scatter_add_out": T_SCATTER_ADD_OUT,
     "nonzero": T_NONZERO,
@@ -5138,6 +5308,7 @@ CATEGORIES = {
     "inplace_sqrt": T_INPLACE_SQRT,
     "inplace_lerp_scalar": T_INPLACE_LERP_SCALAR,
     "inplace_unary": T_INPLACE_UNARY,
+    "inplace_erfinv": T_INPLACE_ERFINV,
     "inplace_unary_scalar": T_INPLACE_UNARY_SCALAR,
     "inplace_binary_tensor": T_INPLACE_BINARY_TENSOR,
     "inplace_two_scalar": T_INPLACE_TWO_SCALAR,
@@ -5147,6 +5318,7 @@ CATEGORIES = {
     "inplace_elu": T_INPLACE_ELU,
     "inplace_masked_fill_scalar": T_INPLACE_MASKED_FILL_SCALAR,
     "inplace_masked_fill_tensor": T_INPLACE_MASKED_FILL_TENSOR,
+    "inplace_masked_scatter": T_INPLACE_MASKED_SCATTER,
     "inplace_clamp": T_INPLACE_CLAMP,
     "inplace_clamp_tensor": T_INPLACE_CLAMP_TENSOR,
     "inplace_clamp_bound": T_INPLACE_CLAMP_BOUND,
@@ -5266,6 +5438,7 @@ FILE_HEADER = """\
 #include <ATen/MemoryOverlap.h>
 #include <array>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -5273,6 +5446,7 @@ FILE_HEADER = """\
 #include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_neg_view_native.h>
+#include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ops/diagonal_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/view_as_complex_native.h>
@@ -5683,6 +5857,13 @@ def main():
             end = body.index("{", start)
             direct[op] = (kernel, body[start:end].rstrip() + ";")
         lowering = foreach_branch(op) + complex_branch(op)
+        if cat == "binary_alpha":
+            # Check before either the scalar fast path or ACLNN casts alpha.
+            lowering = (
+                "  if (!alpha.isIntegral(false))\n"
+                "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
+                + lowering
+            )
         if lowering:
             signature = _kernel_def(kernel).search(body)
             brace = body.index("{", signature.end()) + 1

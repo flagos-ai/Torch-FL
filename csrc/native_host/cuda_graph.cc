@@ -17,33 +17,33 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/Exception.h>
 #include <torch/library.h>
+#if defined(USE_MUSA)
+#include <musa_runtime_api.h>
+#define GRAPH_RUNTIME(name) musa##name
+#elif defined(FLAGOS_ACCEL_METAX)
+#include <mcr/mc_runtime.h>
+#define GRAPH_RUNTIME(name) mc##name
+#else
+#include <cuda_runtime_api.h>
+#define GRAPH_RUNTIME(name) cuda##name
+#endif
 #include <type_traits>
 
 #include <runtime/allocator/caching_device_allocator.h>
-
-// Keep graph lifecycle and allocator semantics shared across the two SDKs.
-#if defined(USE_MUSA)
-#include <musa_runtime_api.h>
-#define FLAGOS_GRAPH_API(name) musa##name
-#else
-#include <cuda_runtime_api.h>
-#define FLAGOS_GRAPH_API(name) cuda##name
-#endif
 
 namespace c10::flagos {
 namespace {
 
 thread_local bool capturing_graph = false;
 
-void check_cuda(FLAGOS_GRAPH_API(Error_t) status, const char* action) {
-  TORCH_CHECK(status == FLAGOS_GRAPH_API(Success),
-              action, ": ", FLAGOS_GRAPH_API(GetErrorString)(status));
+void check_cuda(GRAPH_RUNTIME(Error_t) status, const char* action) {
+  TORCH_CHECK(status == GRAPH_RUNTIME(Success), action, ": ", GRAPH_RUNTIME(GetErrorString)(status));
 }
 
-FLAGOS_GRAPH_API(Stream_t) current_cuda_stream(int device) {
+GRAPH_RUNTIME(Stream_t) current_cuda_stream(int device) {
   auto stream = ::GetCurrentStreamForDevice(device);
   TORCH_CHECK(stream != nullptr, "CUDA Graph could not resolve the FlagOS stream");
-  return reinterpret_cast<FLAGOS_GRAPH_API(Stream_t)>(stream);
+  return reinterpret_cast<GRAPH_RUNTIME(Stream_t)>(stream);
 }
 
 c10::Device flagos_device(int index) {
@@ -53,17 +53,26 @@ c10::Device flagos_device(int index) {
 }  // namespace
 
 std::optional<uint64_t> cuda_stream_capture_id(Stream_t stream) {
-  auto raw = reinterpret_cast<FLAGOS_GRAPH_API(Stream_t)>(stream);
-  if (raw == nullptr || raw == FLAGOS_GRAPH_API(StreamLegacy)) {
+  auto raw = reinterpret_cast<GRAPH_RUNTIME(Stream_t)>(stream);
+  if (raw == nullptr) {
     return std::nullopt;
   }
-  FLAGOS_GRAPH_API(StreamCaptureStatus) status = FLAGOS_GRAPH_API(StreamCaptureStatusNone);
+#if !defined(FLAGOS_ACCEL_METAX)
+  if (raw == GRAPH_RUNTIME(StreamLegacy)) {
+    return std::nullopt;
+  }
+#endif
+  GRAPH_RUNTIME(StreamCaptureStatus) status = GRAPH_RUNTIME(StreamCaptureStatusNone);
   unsigned long long id = 0;
-  check_cuda(FLAGOS_GRAPH_API(StreamGetCaptureInfo)(raw, &status, &id),
-             "Failed to query the CUDA stream capture");
-  TORCH_CHECK(status != FLAGOS_GRAPH_API(StreamCaptureStatusInvalidated),
+#if defined(FLAGOS_ACCEL_METAX)
+  const auto query = mcStreamGetCaptureInfo(raw, &status, &id, nullptr, nullptr, nullptr);
+#else
+  const auto query = GRAPH_RUNTIME(StreamGetCaptureInfo)(raw, &status, &id);
+#endif
+  check_cuda(query, "Failed to query the CUDA stream capture");
+  TORCH_CHECK(status != GRAPH_RUNTIME(StreamCaptureStatusInvalidated),
               "The CUDA Graph capture was invalidated");
-  return status == FLAGOS_GRAPH_API(StreamCaptureStatusActive)
+  return status == GRAPH_RUNTIME(StreamCaptureStatusActive)
       ? std::optional<uint64_t>(id)
       : std::nullopt;
 }
@@ -71,13 +80,13 @@ std::optional<uint64_t> cuda_stream_capture_id(Stream_t stream) {
 Error_t cuda_graph_device_malloc(void** ptr, size_t size) {
   // The allocation itself is a host call. Its address belongs to the private
   // graph pool until every launch of the executable has completed.
-  FLAGOS_GRAPH_API(StreamCaptureMode) previous = FLAGOS_GRAPH_API(StreamCaptureModeRelaxed);
-  check_cuda(FLAGOS_GRAPH_API(ThreadExchangeStreamCaptureMode)(&previous),
+  GRAPH_RUNTIME(StreamCaptureMode) previous = GRAPH_RUNTIME(StreamCaptureModeRelaxed);
+  check_cuda(GRAPH_RUNTIME(ThreadExchangeStreamCaptureMode)(&previous),
              "Failed to enable allocation in CUDA Graph capture");
-  const auto allocation = FLAGOS_GRAPH_API(Malloc)(ptr, size);
-  check_cuda(FLAGOS_GRAPH_API(ThreadExchangeStreamCaptureMode)(&previous),
+  const auto allocation = GRAPH_RUNTIME(Malloc)(ptr, size);
+  check_cuda(GRAPH_RUNTIME(ThreadExchangeStreamCaptureMode)(&previous),
              "Failed to restore CUDA stream capture mode");
-  return allocation == FLAGOS_GRAPH_API(Success) ? Success : ErrorMemoryAllocation;
+  return allocation == GRAPH_RUNTIME(Success) ? Success : ErrorMemoryAllocation;
 }
 
 bool cuda_graph_capture_active() noexcept {
@@ -88,13 +97,13 @@ bool is_current_cuda_stream_capturing() {
   int device = -1;
   TORCH_CHECK(::GetDevice(&device) == Success, "Failed to query the FlagOS device");
   const auto stream = current_cuda_stream(device);
-  if (stream == FLAGOS_GRAPH_API(StreamLegacy)) {
+  if (stream == reinterpret_cast<GRAPH_RUNTIME(Stream_t)>(::GetDefaultStreamForDevice(device))) {
     return false;
   }
-  FLAGOS_GRAPH_API(StreamCaptureStatus) status = FLAGOS_GRAPH_API(StreamCaptureStatusNone);
-  check_cuda(FLAGOS_GRAPH_API(StreamIsCapturing)(stream, &status),
+  GRAPH_RUNTIME(StreamCaptureStatus) status = GRAPH_RUNTIME(StreamCaptureStatusNone);
+  check_cuda(GRAPH_RUNTIME(StreamIsCapturing)(stream, &status),
              "Failed to query the CUDA stream capture");
-  return status != FLAGOS_GRAPH_API(StreamCaptureStatusNone);
+  return status != GRAPH_RUNTIME(StreamCaptureStatusNone);
 }
 
 void check_cuda_graph_rng() {
@@ -103,12 +112,12 @@ void check_cuda_graph_rng() {
 
 struct NativeCudaGraph::State {
   int device{-1};
-  FLAGOS_GRAPH_API(Stream_t) capture_stream{nullptr};
-#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA)
-  FLAGOS_GRAPH_API(Stream_t) last_replay_stream{nullptr};
+  GRAPH_RUNTIME(Stream_t) capture_stream{nullptr};
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
+  GRAPH_RUNTIME(Stream_t) last_replay_stream{nullptr};
 #endif
-  FLAGOS_GRAPH_API(GraphExec_t) executable{nullptr};
-  FLAGOS_GRAPH_API(Event_t) completion{nullptr};
+  GRAPH_RUNTIME(GraphExec_t) executable{nullptr};
+  GRAPH_RUNTIME(Event_t) completion{nullptr};
   std::optional<uint64_t> pool;
   bool capturing{false};
   bool launched{false};
@@ -121,10 +130,10 @@ struct NativeCudaGraph::State {
     try {
       const c10::DeviceGuard guard(flagos_device(device));
       if (capturing) {
-        FLAGOS_GRAPH_API(Graph_t) discarded = nullptr;
+        GRAPH_RUNTIME(Graph_t) discarded = nullptr;
         const auto status = stop_capture(&discarded);
         if (discarded != nullptr) {
-          FLAGOS_GRAPH_API(GraphDestroy)(discarded);
+          GRAPH_RUNTIME(GraphDestroy)(discarded);
         }
         if (capturing) {
           check_cuda(status, "Failed to cancel CUDA Graph capture");
@@ -137,14 +146,12 @@ struct NativeCudaGraph::State {
     }
   }
 
-  FLAGOS_GRAPH_API(Error_t) stop_capture(FLAGOS_GRAPH_API(Graph_t)* graph) {
-    const auto status = FLAGOS_GRAPH_API(StreamEndCapture)(capture_stream, graph);
-    if (status != FLAGOS_GRAPH_API(Success)) {
-      FLAGOS_GRAPH_API(StreamCaptureStatus) capture_status =
-          FLAGOS_GRAPH_API(StreamCaptureStatusInvalidated);
-      const auto query = FLAGOS_GRAPH_API(StreamIsCapturing)(capture_stream, &capture_status);
-      if (query != FLAGOS_GRAPH_API(Success) ||
-          capture_status != FLAGOS_GRAPH_API(StreamCaptureStatusNone)) {
+  GRAPH_RUNTIME(Error_t) stop_capture(GRAPH_RUNTIME(Graph_t)* graph) {
+    const auto status = GRAPH_RUNTIME(StreamEndCapture)(capture_stream, graph);
+    if (status != GRAPH_RUNTIME(Success)) {
+      GRAPH_RUNTIME(StreamCaptureStatus) capture_status = GRAPH_RUNTIME(StreamCaptureStatusInvalidated);
+      if (GRAPH_RUNTIME(StreamIsCapturing)(capture_stream, &capture_status) != GRAPH_RUNTIME(Success) ||
+          capture_status != GRAPH_RUNTIME(StreamCaptureStatusNone)) {
         return status;
       }
     }
@@ -159,15 +166,15 @@ struct NativeCudaGraph::State {
   void release() {
     TORCH_CHECK(!untracked_launch, "CUDA Graph launch completion is unknown");
     if (launched) {
-      check_cuda(FLAGOS_GRAPH_API(EventSynchronize)(completion), "Failed to wait for CUDA Graph replay");
+      check_cuda(GRAPH_RUNTIME(EventSynchronize)(completion), "Failed to wait for CUDA Graph replay");
       launched = false;
     }
     if (executable != nullptr) {
-      check_cuda(FLAGOS_GRAPH_API(GraphExecDestroy)(executable), "Failed to destroy CUDA Graph executable");
+      check_cuda(GRAPH_RUNTIME(GraphExecDestroy)(executable), "Failed to destroy CUDA Graph executable");
       executable = nullptr;
     }
     if (completion != nullptr) {
-      check_cuda(FLAGOS_GRAPH_API(EventDestroy)(completion), "Failed to destroy CUDA Graph event");
+      check_cuda(GRAPH_RUNTIME(EventDestroy)(completion), "Failed to destroy CUDA Graph event");
       completion = nullptr;
     }
     if (pool) {
@@ -177,7 +184,9 @@ struct NativeCudaGraph::State {
   }
 };
 
-NativeCudaGraph::NativeCudaGraph() : state_(std::make_unique<State>()) {
+NativeCudaGraph::NativeCudaGraph() : NativeCudaGraph(false) {}
+
+NativeCudaGraph::NativeCudaGraph(bool global) : state_(std::make_unique<State>()) {
   auto& state = *state_;
   TORCH_CHECK(!capturing_graph, "Nested Torch-FL CUDA Graph capture is unsupported");
   TORCH_CHECK(CachingDeviceAllocator::is_enabled(),
@@ -185,10 +194,11 @@ NativeCudaGraph::NativeCudaGraph() : state_(std::make_unique<State>()) {
   TORCH_CHECK(::GetDevice(&state.device) == Success, "Failed to query the FlagOS device");
   state.capture_stream = current_cuda_stream(state.device);
   TORCH_CHECK(state.capture_stream !=
-                  reinterpret_cast<FLAGOS_GRAPH_API(Stream_t)>(::GetDefaultStreamForDevice(state.device)),
+                  reinterpret_cast<GRAPH_RUNTIME(Stream_t)>(::GetDefaultStreamForDevice(state.device)),
               "CUDA Graph capture requires a non-default FlagOS stream");
-  check_cuda(FLAGOS_GRAPH_API(StreamBeginCapture)(
-                 state.capture_stream, FLAGOS_GRAPH_API(StreamCaptureModeThreadLocal)),
+  const auto mode = global ? GRAPH_RUNTIME(StreamCaptureModeGlobal)
+                           : GRAPH_RUNTIME(StreamCaptureModeThreadLocal);
+  check_cuda(GRAPH_RUNTIME(StreamBeginCapture)(state.capture_stream, mode),
              "Failed to begin CUDA Graph capture");
   state.capturing = true;
   capturing_graph = true;
@@ -204,16 +214,14 @@ NativeCudaGraph::~NativeCudaGraph() = default;
 void NativeCudaGraph::end_capture() {
   auto& state = *state_;
   const c10::DeviceGuard guard(flagos_device(state.device));
-  FLAGOS_GRAPH_API(Graph_t) graph = nullptr;
+  GRAPH_RUNTIME(Graph_t) graph = nullptr;
   const auto status = state.stop_capture(&graph);
-  const std::unique_ptr<std::remove_pointer_t<FLAGOS_GRAPH_API(Graph_t)>,
-                        decltype(&FLAGOS_GRAPH_API(GraphDestroy))>
-      owned_graph(graph, &FLAGOS_GRAPH_API(GraphDestroy));
+  const std::unique_ptr<std::remove_pointer_t<GRAPH_RUNTIME(Graph_t)>, decltype(&GRAPH_RUNTIME(GraphDestroy))>
+      owned_graph(graph, &GRAPH_RUNTIME(GraphDestroy));
   check_cuda(status, "Failed to end CUDA Graph capture");
-  check_cuda(FLAGOS_GRAPH_API(GraphInstantiateWithFlags)(&state.executable, graph, 0),
+  check_cuda(GRAPH_RUNTIME(GraphInstantiateWithFlags)(&state.executable, graph, 0),
              "Failed to instantiate CUDA Graph");
-  check_cuda(FLAGOS_GRAPH_API(EventCreateWithFlags)(
-                 &state.completion, FLAGOS_GRAPH_API(EventDisableTiming)),
+  check_cuda(GRAPH_RUNTIME(EventCreateWithFlags)(&state.completion, GRAPH_RUNTIME(EventDisableTiming)),
              "Failed to create CUDA Graph completion event");
 }
 
@@ -226,22 +234,22 @@ void NativeCudaGraph::replay() {
   const auto stream = current_cuda_stream(state.device);
   TORCH_CHECK(!cuda_stream_capture_id(reinterpret_cast<Stream_t>(stream)),
               "CUDA Graph replay requires a stream outside capture");
-#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
   // Keep one ordered replay chain when the caller changes SDK streams.
   if (state.launched && stream != state.last_replay_stream) {
-    check_cuda(FLAGOS_GRAPH_API(StreamWaitEvent)(stream, state.completion, 0),
+    check_cuda(GRAPH_RUNTIME(StreamWaitEvent)(stream, state.completion, 0),
                "Failed to order CUDA Graph replays across streams");
   }
 #endif
-  check_cuda(FLAGOS_GRAPH_API(GraphLaunch)(state.executable, stream), "Failed to launch CUDA Graph");
+  check_cuda(GRAPH_RUNTIME(GraphLaunch)(state.executable, stream), "Failed to launch CUDA Graph");
   // A wait for the latest recording also covers earlier replays.
-  const auto recorded = FLAGOS_GRAPH_API(EventRecord)(state.completion, stream);
-  if (recorded != FLAGOS_GRAPH_API(Success)) {
-    state.untracked_launch = FLAGOS_GRAPH_API(StreamSynchronize)(stream) != FLAGOS_GRAPH_API(Success);
+  const auto recorded = GRAPH_RUNTIME(EventRecord)(state.completion, stream);
+  if (recorded != GRAPH_RUNTIME(Success)) {
+    state.untracked_launch = GRAPH_RUNTIME(StreamSynchronize)(stream) != GRAPH_RUNTIME(Success);
     check_cuda(recorded, "Failed to record CUDA Graph replay completion");
   }
   state.launched = true;
-#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
   state.last_replay_stream = stream;
 #endif
 }
