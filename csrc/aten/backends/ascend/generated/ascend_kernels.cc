@@ -13,6 +13,7 @@
 #include <ATen/MemoryOverlap.h>
 #include <array>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -20,6 +21,7 @@
 #include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_neg_view_native.h>
+#include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ops/diagonal_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/view_as_complex_native.h>
@@ -2653,6 +2655,8 @@ at::Tensor SubTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   // workspace, launch stream and executor cache below all agree on it.
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
+  if (!alpha.isIntegral(false))
+    at::native::alpha_check(at::result_type(self, other), alpha);
   if (self.dim() > 8 || other.dim() > 8) {
   auto shape = at::infer_size(self.sizes(), other.sizes());
   auto target = at::result_type(self, other);
@@ -2738,6 +2742,8 @@ at::Tensor AddTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   // workspace, launch stream and executor cache below all agree on it.
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
+  if (!alpha.isIntegral(false))
+    at::native::alpha_check(at::result_type(self, other), alpha);
   if (self.dim() > 8 || other.dim() > 8) {
   auto shape = at::infer_size(self.sizes(), other.sizes());
   auto target = at::result_type(self, other);
@@ -3480,19 +3486,14 @@ at::Tensor AmaxKernelAscend(const at::Tensor& self, at::IntArrayRef dim, bool ke
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t ndim = self.dim();
+  if (self.numel() == 0) at::native::zero_numel_check_dims(self, dim, "amax()");
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
@@ -3513,19 +3514,14 @@ at::Tensor AminKernelAscend(const at::Tensor& self, at::IntArrayRef dim, bool ke
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t ndim = self.dim();
+  if (self.numel() == 0) at::native::zero_numel_check_dims(self, dim, "amin()");
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
@@ -5411,14 +5407,15 @@ at::Tensor ZerosLikeKernelAscend(const at::Tensor& self, ::std::optional<at::Sca
     .layout(layout.value_or(self.layout()))
     .device(device.value_or(self.device()))
     .pinned_memory(pin_memory.value_or(false));
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
+  auto fmt = memory_format.value_or(at::MemoryFormat::Preserve);
   // Preserve replicates self's strides when it can; see T_EMPTY_LIKE for why
   // suggest_memory_format() is not a valid stand-in.
   auto result = (fmt == at::MemoryFormat::Preserve && self.is_non_overlapping_and_dense())
     ? at::empty_strided(self.sizes(), self.strides(), options)
     : at::empty(self.sizes(), options,
                 fmt == at::MemoryFormat::Preserve ? self.suggest_memory_format() : fmt);
-  result.zero_();
+  // Use the Ascend scalar fill so compilation cannot re-enter FlagGems zero_.
+  result.fill_(0);
   return result;
 }
 
@@ -5512,6 +5509,15 @@ at::Tensor AddmmKernelAscend(const at::Tensor& self, const at::Tensor& mat1, con
       mat1.scalar_type() != mat2.scalar_type()) {
     auto cpu_result = at::addmm(self.cpu(), mat1.cpu(), mat2.cpu(), beta, alpha);
     return ascend::MoveCpuResultToDevice(std::move(cpu_result), mat1);
+  }
+  // Scaled ACLNN addmm rounds the product before adding the bias in low
+  // precision. Keep the ordinary linear path and FP16-only devices unchanged.
+  const auto dtype = mat1.scalar_type();
+  if ((dtype == at::kHalf || dtype == at::kBFloat16) && self.scalar_type() == dtype &&
+      (!alpha.equal(1) || (!beta.equal(1) && !beta.equal(0))) &&
+      ascend::IsMatmulDtypeSupported(at::kFloat)) {
+    return AddmmKernelAscend(self.to(at::kFloat), mat1.to(at::kFloat), mat2.to(at::kFloat),
+                    beta, alpha).to(dtype);
   }
   std::vector<int64_t> out_shape = {mat1.size(0), mat2.size(1)};
   auto out = ascend::OpPreparation::apply_tensor_without_format(out_shape, self.options());
@@ -5991,6 +5997,48 @@ at::Tensor IndexSelectKernelAscend(const at::Tensor& self, int64_t dim, const at
 
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kAscend, IndexSelectKernelAscend)
 
+at::Tensor& IndexAddOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                    const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
+              self.device() == out.device(), "index_add expects tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() && self.scalar_type() == out.scalar_type(),
+              "index_add expects matching input, source and output dtypes");
+  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+              "index_add expects int32 or int64 indices");
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_add expects a scalar or vector index");
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto values = source.dim() ? source : source.unsqueeze(0);
+  auto sizes = input.sizes().vec();
+  sizes[axis] = index.numel();
+  TORCH_CHECK(values.sizes().equals(sizes), "index_add source shape does not match index and input");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::native::resize_output(out, self.sizes());
+  if (!values.numel()) {
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }
+  // Keep the destination separate until duplicate indices have been accumulated.
+  at::DimVector shape(input.dim(), 1);
+  shape[axis] = index.numel();
+  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
+  auto updates = values.contiguous();
+  if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
+  auto result = at::empty(input.sizes(), input.options());
+  at::scatter_add_out(result, input, axis, indices, updates);
+  out.copy_(result.reshape(self.sizes()));
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IndexAddOutFn, index_add_out_dispatcher, Backend::kAscend, IndexAddOutKernelAscend)
+
 at::Tensor& IndexCopyOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
                         const at::Tensor& source, at::Tensor& out) {
   // Issue #326: make the primary tensor's device current, so the
@@ -6209,6 +6257,11 @@ at::Tensor& AddInplaceTensorKernelAscend(at::Tensor& self, const at::Tensor& oth
   }
 
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());
@@ -6574,9 +6627,21 @@ at::Tensor& ErfinvInplaceKernelAscend(at::Tensor& self) {
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  ascend::AclTensorWrapper acl_self(self);
-  EXEC_ASCEND_CMD(aclnnInplaceErfinv, const_cast<aclTensor*>(acl_self.get()));
-  return self;
+  const bool refine = self.scalar_type() == at::kFloat && self.numel() != 0;
+  auto result = refine ? self.clone(at::MemoryFormat::Contiguous) : self;
+  ascend::AclTensorWrapper acl_result(result);
+  EXEC_ASCEND_CMD(aclnnInplaceErfinv, const_cast<aclTensor*>(acl_result.get()));
+  if (!refine) return self;
+
+  // One Newton step on erfc(|y|) = 1 - |x| avoids cancellation near +/-1.
+  // Keep ACLNN's central values, signed zeros, infinities and domain errors.
+  auto x = at::abs(self);
+  auto tail = (x > 0.75) & (x < 1.0);
+  auto y = at::where(tail, result, at::zeros_like(result));
+  auto residual = at::erfc(at::abs(y)) - (1.0 - x);
+  constexpr double sqrt_pi_over_two = 0.886226925452758;
+  auto step = residual * sqrt_pi_over_two * at::exp(y * y);
+  return self.copy_(at::where(tail, at::where(y < 0, y - step, y + step), result));
 }
 
 REGISTER_IMPL_TO_DISPATCHER(ErfinvInplaceFn, erfinv_inplace_dispatcher, Backend::kAscend, ErfinvInplaceKernelAscend)
@@ -7305,6 +7370,11 @@ at::Tensor& SubInplaceTensorKernelAscend(at::Tensor& self, const at::Tensor& oth
   }
 
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());
@@ -7525,6 +7595,7 @@ at::Tensor& ClampInplaceKernelAscend(at::Tensor& self, const ::std::optional<at:
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
+  at::assert_no_internal_overlap(self);
   auto tmp = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
 
@@ -7550,6 +7621,9 @@ at::Tensor& ClampInplaceTensorKernelAscend(at::Tensor& self, const ::std::option
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
+  at::assert_no_internal_overlap(self);
+  if (min) at::assert_no_partial_overlap(self, *min);
+  if (max) at::assert_no_partial_overlap(self, *max);
   auto tmp = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
   auto coerce = [&](const ::std::optional<at::Tensor>& t) {
@@ -7580,6 +7654,7 @@ at::Tensor& ClampMinInplaceKernelAscend(at::Tensor& self, const at::Scalar& boun
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
+  at::assert_no_internal_overlap(self);
   auto tmp = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
 
@@ -8440,6 +8515,8 @@ at::Tensor ConstantPadNdKernelAscend(const at::Tensor& self, at::IntArrayRef pad
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
+  // The ATen composite uses device fill and copy without an ACL complex descriptor.
+  if (self.is_complex()) return at::native::constant_pad_nd(self, pad, value);
   auto input_sizes = self.sizes().vec();
   auto ndim = input_sizes.size();
   auto pad_size = pad.size();

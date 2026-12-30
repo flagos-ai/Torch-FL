@@ -24,7 +24,7 @@
 // cannot be reached at all.
 // Excluded ops, left to cpu_fallback:
 //
-// Total: 588 ops registered here, 52 further FlagGems ops already claimed by cambricon_register.inc.
+// Total: 584 ops registered here, 49 further FlagGems ops already claimed by cambricon_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
@@ -322,7 +322,6 @@
   m.impl("lcm", WrapperLcm);
   m.impl("lcm_", WrapperLcmInplace);
   m.impl("le.Scalar", WrapperLeScalar);
-  m.impl("le.Tensor", WrapperLeTensor);
   m.impl("le_.Scalar", WrapperLeInplaceScalar);
   m.impl("le_.Tensor", WrapperLeInplaceTensor);
   m.impl("leaky_relu", WrapperLeakyRelu);
@@ -333,8 +332,6 @@
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
   m.impl("lgamma", WrapperLgamma);
   m.impl("lgamma_", WrapperLgammaInplace);
-  m.impl("lift", WrapperLift);
-  m.impl("lift.out", WrapperLiftOut);
   m.impl("linalg_cross", WrapperLinalgCross);
   m.impl("linalg_cross.out", WrapperLinalgCrossOut);
   m.impl("linalg_eig", WrapperLinalgEig);
@@ -604,7 +601,6 @@
   m.impl("var.correction", WrapperVarCorrection);
   m.impl("var_mean.correction", WrapperVarMeanCorrection);
   m.impl("vdot", WrapperVdot);
-  m.impl("view_as_complex", WrapperViewAsComplex);
   m.impl("where.self_out", WrapperWhereSelfOut);
   m.impl("xlogy.OutScalar_Other", WrapperXlogyOutscalarOther);
   m.impl("xlogy.OutScalar_Self", WrapperXlogyOutscalarSelf);

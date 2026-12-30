@@ -305,7 +305,12 @@ at::Tensor ConvolutionOverrideableKernelMusa(
     bool transposed,
     at::IntArrayRef output_padding,
     int64_t groups) {
+  // muDNN consumes raw pointers. Stage every operand on the same device.
+  const auto device = input.is_privateuseone() ? input.device()
+      : weight.is_privateuseone() ? weight.device() : bias.value_or(input).device();
   if (!ConvSupported(input, weight, transposed)) {
+    TORCH_CHECK(CpuFallbackAllowed(),
+                "MUSA convolution does not permit CPU fallback");
     const auto bias_cpu = bias.has_value() && bias->defined()
         ? std::optional<at::Tensor>(bias->cpu())
         : std::nullopt;
@@ -319,7 +324,7 @@ at::Tensor ConvolutionOverrideableKernelMusa(
                transposed,
                output_padding,
                groups)
-        .to(input.device());
+        .to(device);
   }
 
   const int64_t spatial = input.dim() - 2;
@@ -327,8 +332,8 @@ at::Tensor ConvolutionOverrideableKernelMusa(
 
   // mudnn needs NCHW-contiguous operands, so a channels-last or sliced input is
   // materialized here (MudnnCopy does that on device via clone/contiguous).
-  const at::Tensor in4 = To4d(input).contiguous();
-  const at::Tensor w4 = To4d(weight).contiguous();
+  const at::Tensor in4 = To4d(input.to(device)).contiguous();
+  const at::Tensor w4 = To4d(weight.to(device)).contiguous();
 
   std::vector<int64_t> out_sizes{in4.size(0), w4.size(0)};
   for (int i = 0; i < 2; ++i) {
@@ -369,7 +374,7 @@ at::Tensor ConvolutionOverrideableKernelMusa(
           }));
 
   if (bias.has_value() && bias->defined() && bias->numel() > 0) {
-    out4 = AddBias(out4, *bias);
+    out4 = AddBias(out4, bias->to(device));
   }
   // Drop the synthetic H dim again for the 1D case.
   return spatial == 1 ? out4.squeeze(2) : out4;
@@ -393,8 +398,12 @@ ConvolutionBackwardOverrideableKernelMusa(
     at::IntArrayRef output_padding,
     int64_t groups,
     std::array<bool, 3> output_mask) {
+  const auto device = input.is_privateuseone() ? input.device()
+      : weight.is_privateuseone() ? weight.device() : grad_output.device();
   if (!ConvSupported(input, weight, transposed) ||
       !ConvSupportsDtype(grad_output.scalar_type())) {
+    TORCH_CHECK(CpuFallbackAllowed(),
+                "MUSA convolution backward does not permit CPU fallback");
     auto res = at::convolution_backward(
         grad_output.cpu(),
         input.cpu(),
@@ -408,7 +417,7 @@ ConvolutionBackwardOverrideableKernelMusa(
         groups,
         output_mask);
     const auto to_dev = [&](const at::Tensor& t) {
-      return t.defined() ? t.to(input.device()) : t;
+      return t.defined() ? t.to(device) : t;
     };
     return std::make_tuple(
         to_dev(std::get<0>(res)),
@@ -419,9 +428,10 @@ ConvolutionBackwardOverrideableKernelMusa(
   const int64_t spatial = input.dim() - 2;
   const auto params = To2dParams(stride, padding, dilation, spatial);
 
-  const at::Tensor in4 = To4d(input).contiguous();
-  const at::Tensor w4 = To4d(weight).contiguous();
-  const at::Tensor gy4 = To4d(grad_output).contiguous().to(in4.scalar_type());
+  const at::Tensor in4 = To4d(input.to(device)).contiguous();
+  const at::Tensor w4 = To4d(weight.to(device)).contiguous();
+  const auto grad = grad_output.to(device);
+  const at::Tensor gy4 = To4d(grad).contiguous().to(in4.scalar_type());
 
   musa_ops::mudnn::Convolution op;
   ConfigureConvOp(op, params, groups);
@@ -490,7 +500,7 @@ ConvolutionBackwardOverrideableKernelMusa(
         dims.push_back(d);
       }
     }
-    grad_bias = grad_output.sum(dims);
+    grad_bias = grad.sum(dims);
   }
 
   return std::make_tuple(grad_input, grad_weight, grad_bias);

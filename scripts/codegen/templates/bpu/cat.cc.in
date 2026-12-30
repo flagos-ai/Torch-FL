@@ -1,0 +1,79 @@
+  std::vector<const Tensor*> all;
+  int64_t rank = 0;
+  for (const Tensor& t : tensors) {
+    elem::CheckDevice(t, "$op");
+    elem::CheckDtype(t, "$op");
+    all.push_back(&t);
+    rank = std::max<int64_t>(rank, t.dim());
+  }
+  TORCH_CHECK(!all.empty(), "s600ops: cat expects at least one tensor");
+  TORCH_CHECK(rank > 0, "s600ops: cat expects tensors with rank >= 1");
+  std::vector<const Tensor*> kept;
+  for (const Tensor* t : all) {
+    // torch.cat ignores a legacy 1-D empty tensor (0,) in a higher-rank cat;
+    // Qwen3's prefill KV-cache update does exactly cat([empty(0), (1,8,16,128)]).
+    if (t->numel() == 0 && t->dim() < rank) continue;
+    kept.push_back(t);
+  }
+  TORCH_CHECK(!kept.empty(), "s600ops: cat has no non-skipped tensor");
+  const int64_t d = elem::NormalizeDim(dim, rank, "$op");
+  const auto dtype = kept[0]->scalar_type();
+  const auto device = kept[0]->device();
+  for (const Tensor* t : kept) {
+    TORCH_CHECK(t->scalar_type() == dtype,
+                "s600ops: cat dtype mismatch: ", t->scalar_type(), " vs ",
+                dtype);
+    TORCH_CHECK(t->device() == device, "s600ops: cat device mismatch");
+    TORCH_CHECK(t->dim() == rank, "s600ops: cat rank mismatch: ", t->dim(),
+                " vs ", rank);
+  }
+  std::vector<int64_t> out_shape(rank, 0);
+  for (int64_t i = 0; i < rank; ++i) {
+    if (i == d) {
+      int64_t sum = 0;
+      for (const Tensor* t : kept) sum += t->size(i);
+      out_shape[i] = sum;
+    } else {
+      out_shape[i] = kept[0]->size(i);
+      for (const Tensor* t : kept) {
+        TORCH_CHECK(t->size(i) == out_shape[i], "s600ops: cat size mismatch at dim ",
+                    i, ": ", t->size(i), " vs ", out_shape[i]);
+      }
+    }
+  }
+  Tensor out = at::empty(out_shape, kept[0]->options());
+  if (out.numel() == 0) return out;
+  std::vector<Tensor> holders;
+  std::vector<const Tensor*> contig;
+  holders.reserve(kept.size());  // keep &holders.back() stable
+  contig.reserve(kept.size());
+  for (const Tensor* t : kept) {
+    if (t->is_contiguous()) {
+      contig.push_back(t);
+    } else {
+      holders.push_back(t->contiguous());
+      contig.push_back(&holders.back());
+    }
+  }
+  int64_t prefix = 1;
+  for (int64_t i = 0; i < d; ++i) prefix *= out_shape[i];
+  int64_t inner = 1;
+  for (int64_t i = d + 1; i < rank; ++i) inner *= out_shape[i];
+  const size_t esize = static_cast<size_t>(out.element_size());
+  char* dst = static_cast<char*>(out.data_ptr());
+  const int64_t out_dim = out_shape[d];
+  for (int64_t o = 0; o < prefix; ++o) {
+    int64_t dim_off = 0;
+    for (const Tensor* t : contig) {
+      const int64_t tdim = t->size(d);
+      const size_t bytes = static_cast<size_t>(tdim * inner) * esize;
+      if (bytes > 0) {
+        const char* src = static_cast<const char*>(t->const_data_ptr()) +
+                          static_cast<size_t>(o * tdim * inner) * esize;
+        char* dp = dst + static_cast<size_t>(o * out_dim * inner + dim_off * inner) * esize;
+        std::memcpy(dp, src, bytes);
+      }
+      dim_off += tdim;
+    }
+  }
+  return out;

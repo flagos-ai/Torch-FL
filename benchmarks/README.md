@@ -240,3 +240,17 @@ them — which is why the C++ route is a per-op key in the conf, checked op by o
 rather than a blanket switch. The negative `mm` result is a concrete argument for
 keeping the per-op routing table selective (Stage C) rather than
 C++-dispatching everything.
+
+## S600 A3 decode (Qwen3-0.6B, BPU)
+
+`benchmarks/s600_a3_decode.py` runs the A3 decode acceptance protocol on the
+S600 board (8 warmup + 24 greedy steps, tokens must end in 389), printing
+ms/token and, with `--stats`, the per-phase breakdown. It reads the model
+package and weights from the `FLAGOS_S600_A3_MODELS` / `FLAGOS_S600_A3_WEIGHTS`
+cache defaults and skips cleanly on machines without the BPU runtime or the
+package. See [the A3 decode guide](../docs/vendors/bpu/s600_a3_decode.md).
+
+```bash
+FLAGOS_ACCELERATOR=bpu FLAGOS_S600_A3=1 \
+  python benchmarks/s600_a3_decode.py --model ~/models/Qwen3-0.6B
+```

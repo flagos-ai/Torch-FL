@@ -68,17 +68,22 @@ def prepare(source, metadata, driver):
         raise RuntimeError("native XPU hosts do not support launch-time quantization")
 
     ranks: list[int] = []
-    parameters = [
-        (_WIDTHS[driver.ty_to_cpp(kind)], _TYPE_TAGS.get(kind, 0), kind in ("i1", "u1"))
-        for parameter in source.signature.values()
-        if parameter != "constexpr"
-        for kind in _flatten(parameter, ranks)
-    ]
-    # FlagTree's XPU host parses the two low-precision scalar types as float.
-    signature = {
-        name: "fp32" if kind in ("fp16", "bf16") else kind
-        for name, kind in source.signature.items()
-    }
+    parameters = []
+
+    def normalize(parameter):
+        # Launcher::Add keeps tuple paths but XpuKernel consumes a flat record
+        # per runtime slot. Build both layouts in the same depth-first walk.
+        if isinstance(parameter, tuple):
+            return tuple(normalize(child) for child in parameter)
+        if parameter == "constexpr":
+            return parameter
+        for kind in _flatten(parameter, ranks):
+            width = _WIDTHS[driver.ty_to_cpp(kind)]
+            parameters.append((width, _TYPE_TAGS.get(kind, 0), kind in ("i1", "u1")))
+        # FlagTree's XPU host parses the two low-precision scalar types as float.
+        return "fp32" if parameter in ("fp16", "bf16") else parameter
+
+    signature = {name: normalize(kind) for name, kind in source.signature.items()}
     values = dict(
         metadata._asdict() if hasattr(metadata, "_asdict") else vars(metadata)
     )

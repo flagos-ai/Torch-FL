@@ -42,6 +42,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CONF_DIR = REPO_ROOT / "torch_fl" / "configs"
 ATEN_DIR = REPO_ROOT / "csrc" / "aten"
 GEN_DIR = ATEN_DIR / "generated"
+METADATA_VIEWS = {
+    "_unsafe_view": "unsafe_view",
+    "slice.Tensor": "slice_tensor",
+    "transpose.int": "transpose_int",
+    "view_as_complex": "view_as_complex",
+}
 BACKENDS_DIR = ATEN_DIR / "backends"
 
 # Routed ops registered outside the checked-in fragments, invisible
@@ -49,6 +55,7 @@ BACKENDS_DIR = ATEN_DIR / "backends"
 # ``scripts/codegen/gen_vendor_confs.py``.
 EXTRA_NATIVE = {
     "ascend": {"matmul", "matmul_backward"},
+    "kunlunxin": {"scaled_dot_product_attention"},
     "iluvatar": {
         "_conj",
         "view_as_real",
@@ -106,6 +113,7 @@ PLATFORMS = sorted(PLATFORM_REGISTRATION)
 CONF_MATCHES_REGISTRATION_PLATFORMS = [
     "apple",
     "ascend",
+    "biren",
     "enflame",
     "iluvatar",
     "kunlunxin",
@@ -282,7 +290,7 @@ def test_full_coverage_confs_share_one_op_set():
     # FlagGems-primary conf (iluvatar) and the CUDA-boxing confs (dcu, metax,
     # ppu).  ``backends_nvidia.conf`` is the *base*
     list (the one ``codegen_ops.py`` rewrites) and therefore lacks the three
-    widened ops; ``backends_drobotics.conf`` routes 34 ops to its own kernel
+    widened ops; ``backends_drobotics.conf`` routes ops to its own kernel
     and ``backends_tsingmicro.conf`` is hand-written and sparse.  Those two are
     asserted separately.
     """
@@ -366,10 +374,12 @@ def test_vendor_routes_are_registered(platform):
     op to a vendor kernel names a backend no call can arrive at.  The call
     would raise "backend not registered" instead of falling back to CPU.
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
     vendor_routed = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() == platform
+        op
+        for op, value in routes.items()
+        if any(part.rsplit(":", 1)[-1].strip() == platform for part in value.split(";"))
     }
     unregistered = sorted(vendor_routed - registered)
     assert not unregistered, (
@@ -387,11 +397,9 @@ def test_accelerated_routes_are_registered(platform):
     only reaches a kernel if the op is claimed on PrivateUse1.  An op left
     unregistered with an accelerated route raises "backend not registered".
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
-    accelerated = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() != "none"
-    }
+    accelerated = {op for op, value in routes.items() if value != "none"}
     unregistered = sorted(accelerated - registered)
     assert not unregistered, (
         f"{platform}: {len(unregistered)} accelerated routes name ops not "
@@ -434,15 +442,13 @@ def test_hygon_random_range_has_one_native_host_claim():
 def test_registered_ops_are_never_left_at_none(platform):
     """A registered op left at ``none`` sends a real kernel to ``cpu_fallback``.
 
-    ``none`` is only correct for ops the platform *skips* on PrivateUse1.
+    Shared metadata kernels are selected separately by CMake.
     Registration claiming an op and the conf leaving it at ``none`` is drift:
     the kernel exists but no call reaches it.
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
-    none_ops = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() == "none"
-    }
+    none_ops = {op for op, value in routes.items() if value == "none"}
     stranded = sorted(none_ops & registered)
     assert not stranded, (
         f"{platform}: {len(stranded)} ops are registered but routed to "
@@ -483,14 +489,38 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
     "platform,overrides,expected",
     [
         ("apple", {}, ["base"]),
+        ("metax", {}, ["flaggems"]),
+        *[
+            (
+                vendor,
+                {},
+                [
+                    key
+                    for key in ("base", "vendor", "flaggems")
+                    if PLATFORM_REGISTRATION[vendor].get(key)
+                ],
+            )
+            for vendor in (
+                "ascend",
+                "enflame",
+                "iluvatar",
+                "kunlunxin",
+                "cambricon",
+                "tsingmicro",
+                "drobotics",
+            )
+        ],
+        ("biren", {"FLAGOS_BUILD_FLAGGEMS": "OFF"}, ["vendor"]),
+        ("biren", {"FLAGOS_BUILD_VENDOR": "OFF", "FLAGOS_BUILD_FLAGGEMS": "OFF"}, []),
         ("enflame", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("kunlunxin", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["base", "flaggems"]),
         ("mthreads", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("mthreads", {}, ["vendor", "flaggems"]),
         ("nvidia", {}, ["flaggems"]),
         ("nvidia", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
-        ("hygon", {}, ["flaggems"]),
-        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
-        ("iluvatar", {}, ["vendor", "flaggems"]),
+        ("hygon", {}, ["vendor", "flaggems"]),
+        ("hygon", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["vendor", "flaggems", "native_host"]),
         (
             "iluvatar",
             {"FLAGOS_NATIVE_HOSTS": "ON"},
@@ -547,14 +577,17 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     ]
     assert paths == expected_paths
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
-    for view in ("view_as_real", "view_as_complex"):
-        selected_claims = sum(
-            view in _registered_ops(ATEN_DIR / path) for path in paths
-        )
+    for op, kernel in {
+        "view_as_real": "view_as_real",
+        **METADATA_VIEWS,
+        "_thnn_fused_lstm_cell": "LstmCellForward",
+        "_thnn_fused_lstm_cell_backward_impl": "LstmCellBackward",
+    }.items():
+        selected_claims = sum(op in _registered_ops(ATEN_DIR / path) for path in paths)
         shared_claims = generated.count(
-            f'm.impl("{view}", at::native::flagos::{view});'
+            f'm.impl("{op}", at::native::flagos::{kernel});'
         )
-        assert selected_claims + shared_claims == 1, view
+        assert selected_claims + shared_claims == 1, op
 
 
 # ---------------------------------------------------------------------------
@@ -758,12 +791,12 @@ def test_conf_route_counts_are_stable():
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
         # Native indexing and the SDPA mask out variant use ACLNN.
-        "ascend": {"ascend": 219, "flaggems": 217, "none": 1609},
-        # The BPU is native: 34 ops route to the generated kernel layer, the
-        # rest to `none`. Those kernels submit .hbm artifacts from
-        # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
-        # a routing table cannot express.
-        "drobotics": {"none": 2011, "drobotics": 34},
+        # amin, amax and nll_loss_backward also use their registered ACLNN kernels.
+        "ascend": {"ascend": 225, "flaggems": 213, "none": 1607},
+        # Biren's three dtype-specific routes have a base route of none.
+        "biren": {"none": 2045},
+        # The native S600 registry includes add.out for math SDPA masks.
+        "drobotics": {"none": 1961, "drobotics": 84},
         # Measured on H100 after rebasing onto the main that carries #340.
         # #340 added three exception groups (cuda_route_exceptions for
         # contract/compile defects -- since renamed flaggems_route_exceptions,
@@ -778,13 +811,9 @@ def test_conf_route_counts_are_stable():
         # instead of cpu_fallback. Both effects apply: 549/1485.
         #
         # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
-        "nvidia": {"flaggems": 560, "none": 1474, "nvidia": 1},
-        # dcu/metax/ppu are CUDA-ABI platforms with no vendor kernel of their
-        # own on this tree, and a default conf never routes boxing (AGENTS.md,
-        # "Day-0 boxing confs"): what FlagGems does not cover -- including each
-        # platform's measured triton gaps -- is `none` (cpu_fallback). The
-        # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1576, "flaggems": 469},
+        "nvidia": {"flaggems": 556, "none": 1478, "nvidia": 1},
+        # DTK rocFFT handles the three functional Fourier transforms.
+        "hygon": {"none": 1574, "flaggems": 468, "hygon": 3},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -799,7 +828,7 @@ def test_conf_route_counts_are_stable():
         # instead. See NATIVE_TRITON_GAPS["enflame"].
         # Native argmax/default+out close two CPU routes. Isolated precision
         # checks restore SiLU to FlagGems and retain the vendor mean.dim path.
-        "enflame": {"none": 1595, "enflame": 197, "flaggems": 253},
+        "enflame": {"none": 1598, "enflame": 198, "flaggems": 249},
         # kunlunxin is a native vendor backend: every op routes to the vendor
         # XPU SDK (``kunlunxin``), to FlagGems, or is left at ``none`` -- there
         # is no ``cuda`` route.  The ``kunlunxin`` count is exactly what
@@ -819,7 +848,9 @@ def test_conf_route_counts_are_stable():
         # the three this lane itself rejected on the first attempt, and they are
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
         # The native SDK serves six additional eager foreach overloads.
-        "kunlunxin": {"none": 1704, "kunlunxin": 82, "flaggems": 259},
+        # Exclude recursive eigvals and incorrect LDL factorization (#1140, #1141).
+        # XDNN serves constant_pad_nd for sequence padding (#668).
+        "kunlunxin": {"none": 1701, "kunlunxin": 87, "flaggems": 257},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were
@@ -842,10 +873,11 @@ def test_conf_route_counts_are_stable():
         # matrix claim needs the key registered, and a default conf may not route
         # boxing. The day-0 variant keeps `boxing`. Measured on a C550; see
         # METAX_FLAGGEMS_MEASURED in gen_vendor_confs.py.
-        "metax": {"flaggems": 588, "none": 1443, "flaggems_cpp": 14},
+        # The ordinary MetaX BCE adapter adds one FlagGems route.
+        "metax": {"flaggems": 591, "none": 1440, "flaggems_cpp": 14},
         # muDNN supplies the eager class-index loss and in-place scalar mul.
-        "mthreads": {"none": 1519, "flaggems": 468, "mthreads": 58},
-        "thead": {"none": 1449, "flaggems": 596},
+        "mthreads": {"none": 1523, "flaggems": 464, "mthreads": 58},
+        "thead": {"none": 1453, "flaggems": 592},
         # Iluvatar adds a native, non-boxing vendor slot on top of FlagGems
         # (scripts/codegen/codegen_iluvatar.py). Its counts are DERIVED, not
         # pinned: the native cohort is a moving measurement -- the first landing
@@ -890,7 +922,7 @@ def test_conf_route_counts_are_stable():
         # CompositeImplicitAutograd and never reaches a backend key, and the
         # ``conv`` category under ``convolution_overrideable`` alone for the same
         # reason about ``aten.convolution``; see scripts/codegen/codegen_mps.py.
-        "apple": {"none": 1929, "apple": 116},
+        "apple": {"none": 1927, "apple": 118},
         # Twelve ops that cpu_fallbacked in the Qwen-Image-2.1 census moved to
         # flaggems (all.dim, clamp_min, div.Tensor, gelu, gt.Scalar, gt.Tensor,
         # index_select, isneginf, nonzero, tanh, tril, zero_); 51 -> 63, then

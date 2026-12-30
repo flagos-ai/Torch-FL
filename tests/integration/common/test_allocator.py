@@ -110,3 +110,27 @@ def test_memory_reserved_matches_stats_after_a_live_allocation():
     assert torch_fl.flagos.memory_reserved() == stats["reserved_bytes"]
     assert stats["reserved_bytes"] >= stats["allocated_bytes"]
     del buffer
+
+
+@pytest.mark.anyplatform
+def test_allocator_churn_with_rerecorded_event_between_streams():
+    producer = torch.flagos.Stream()
+    consumer = torch.flagos.Stream()
+    event = torch.flagos.Event()
+    for index in range(12):
+        expected = torch.arange(32 * index, 32 * (index + 1), dtype=torch.int32)
+        with torch.flagos.stream(producer):
+            source = expected.to(DEVICE)
+            event.record(producer)
+        with torch.flagos.stream(consumer):
+            event.wait(consumer)
+            result = torch.empty(expected.shape, dtype=torch.int32, device=DEVICE)
+            result.copy_(source)
+            copied = result.cpu()
+            assert result.shape == expected.shape
+            assert result.dtype == expected.dtype
+            assert result.device == torch.device(DEVICE)
+            del source
+            del result
+        assert torch.equal(copied, expected)
+        del copied

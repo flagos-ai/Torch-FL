@@ -66,33 +66,7 @@ class CaseGapIssue:
             raise ValueError("upstream must be owner/repository/issues/number")
 
 
-_ISSUES = (
-    CaseGapIssue(
-        number="#710",
-        cases=(
-            "tests/integration/ops/test_all_dispatch.py"
-            "::TestAllCorrectness::test_all_empty_dimensions",
-            "tests/integration/ops/test_all_dispatch.py"
-            "::TestAllCorrectness::test_all_empty_tensor",
-            "tests/integration/ops/test_all_dispatch.py"
-            "::TestAllCorrectness::test_all_empty_dim_reduction",
-            "tests/integration/ops/test_all_dispatch.py"
-            "::TestAllCorrectness::test_all_empty_results_keep_their_shape",
-            "tests/integration/ops/test_all_dispatch.py"
-            "::TestAllCorrectness::test_all_empty_full_reduction",
-            "tests/integration/ops/test_all_dispatch.py"
-            "::TestAllCorrectness::test_all_dim_empty_reduction_reaches_its_route",
-            "tests/integration/ops/test_all_dispatch.py"
-            "::TestAllDispatch::test_dispatch_log_flaggems_python",
-        ),
-        upstream="flagos-ai/FlagGems/issues/8411",
-    ),
-    CaseGapIssue(
-        number="#710",
-        routes=("all", "all:flaggems_python"),
-        upstream="flagos-ai/FlagGems/issues/8411",
-    ),
-)
+_ISSUES = ()
 
 
 def open_case_gap(key: str) -> CaseGapIssue:

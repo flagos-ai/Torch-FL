@@ -1,0 +1,49 @@
+  TORCH_CHECK(self.device().is_privateuseone() && mat2.device().is_privateuseone(),
+              "s600ops: mm expects flagos tensors");
+  TORCH_CHECK(self.scalar_type() == at::kHalf, "s600ops: mm only supports float16 A, got ",
+              self.scalar_type());
+  TORCH_CHECK(mat2.scalar_type() == at::kHalf,
+              "s600ops: mm only supports float16 B, got ",
+              mat2.scalar_type());
+  TORCH_CHECK(self.dim() == 2 && mat2.dim() == 2,
+              "s600ops: mm expects 2-D operands, got ", self.sizes(), " and ",
+              mat2.sizes());
+  const int64_t M64 = self.size(0);
+  const int64_t K64 = self.size(1);
+  const int64_t K2 = mat2.size(0);
+  const int64_t N64 = mat2.size(1);
+  TORCH_CHECK(K64 == K2, "s600ops: mm shape mismatch: ", self.sizes(), " x ",
+              mat2.sizes());
+  TORCH_CHECK(M64 >= 0 && K64 >= 0 && N64 >= 0 && M64 <= 2147483647LL &&
+                  K64 <= 2147483647LL && N64 <= 2147483647LL,
+              "s600ops: mm shape too large: ", self.sizes(), " x ",
+              mat2.sizes());
+  const int K = static_cast<int>(K64);
+  TORCH_CHECK(M64 > 0, "s600ops: mm only supports M >= 1, got M=", M64);
+
+  // Normalize A to contiguous row-major (native device-side copy, no CPU
+  // op). Weights normally stay contiguous; non-contiguous A is rare and small.
+  const at::Tensor a_contig = self.is_contiguous() ? self : self.contiguous();
+  TORCH_CHECK(a_contig.is_contiguous() && a_contig.data_ptr() != nullptr,
+              "s600ops: mm could not make A contiguous");
+
+  // B layout: contiguous K x N (b_nk=0, PyTorch mm(A, B)); or an N x K
+  // contiguous weight viewed as B = weight.t() (b_nk=1, nn.Linear). Both
+  // have a contiguous N*K/ K*N region at data_ptr(), which is what
+  // s600_tae_mm_f16_weight_prepare expects.
+  int b_nk = 0;
+  const bool b_contig = mat2.is_contiguous();
+  const bool b_transposed = mat2.stride(0) == 1 && mat2.stride(1) == K;
+  if (b_contig) {
+    b_nk = 0;
+  } else if (b_transposed) {
+    b_nk = 1;
+  } else {
+    TORCH_CHECK(false,
+                "s600ops: mm only supports B contiguous KxN or contiguous NxK "
+                "transposed view (strides (1,K)); got shape ", mat2.sizes(),
+                " strides ", mat2.strides());
+  }
+  auto out = at::empty({M64, N64}, self.options());
+  bpu::RunPackedGemm(a_contig, mat2, out, b_nk);
+  return out;
