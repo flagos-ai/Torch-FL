@@ -3318,7 +3318,14 @@ at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const a
   const auto& source = self;
   const auto& positions = index;
 #endif
-  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_select", {source, dim, positions}); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions));
+  auto on_miss = [&]() -> at::Tensor {
+#if defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_HOSTS)
+    TORCH_CHECK(false, "index_select(): Iluvatar requires a typed Native Host");
+#else
+    return CallPythonOp_Generic("flag_gems.index_select", {source, dim, positions});
+#endif
+  };
+  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return on_miss(); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions));
   UnboxToFlagos(result);
   return result;
 }
@@ -7568,7 +7575,7 @@ at::Tensor & GatherOutAdapter(const at::Tensor & self, int64_t dim, const at::Te
 }
 REGISTER_IMPL_TO_DISPATCHER(GatherOutFn, gather_out_dispatcher, Backend::kFlagGems, GatherOutAdapter)
 #endif
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)
 at::Tensor & IndexSelectOutAdapter(const at::Tensor & self, int64_t dim, const at::Tensor & index, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   at::assert_no_overlap(out, self);

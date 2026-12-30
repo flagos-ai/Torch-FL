@@ -184,6 +184,14 @@ class Copied(torch.nn.Module):
         return x.reshape(copied)
 
 
+class InsertAxis(torch.nn.Module):
+    def forward(self, x: torch.Tensor, dim: int) -> torch.Tensor:
+        order = [i for i in range(x.ndim - 1)]
+        alias = order
+        alias.insert(dim, x.ndim - 1)
+        return x.permute(order)
+
+
 class TupleIndex(torch.nn.Module):
     def forward(self, x: torch.Tensor, index: int) -> int:
         shape = (x.size(0), x.size(1))
@@ -435,6 +443,7 @@ PROGRAMS = (
     Aliased,
     Nested,
     Copied,
+    InsertAxis,
     TupleIndex,
     SortOutputs,
     SortOutBuffers,
@@ -828,6 +837,15 @@ def test_filtered_metadata_range_preserves_zero_step_error(compiled_hosts):
         filtered_metadata_range(0, 7, 0, [])
     with pytest.raises(RuntimeError, match="zero"):
         compiled_hosts.FilteredMetadataRange(0, 7, 0, [])
+
+
+@pytest.mark.parametrize("dim", [-10, -1, 0, 1, 2, 10])
+def test_insert_axis_clamps_indices_and_preserves_aliases(compiled_hosts, dim):
+    value = torch.arange(24).reshape(2, 3, 4)
+    actual = compiled_hosts.InsertAxis(value, dim)
+    expected = InsertAxis()(value, dim)
+    assert actual.stride() == expected.stride()
+    torch.testing.assert_close(actual, expected)
 
 
 def test_tuple_runtime_indices_and_bounds(compiled_hosts):

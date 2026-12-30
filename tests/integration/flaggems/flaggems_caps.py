@@ -96,6 +96,8 @@ FLAGGEMS_ROUTING_CALLS = {
     "where.self": "torch.where(a > 0, a, b)",
     "masked_fill.Tensor": "a.masked_fill(a > 0, zero)",
     "embedding": "torch.nn.functional.embedding(idx, w)",
+    "index_select": "torch.index_select(a, 0, idx)",
+    "index_select.out": "torch.index_select(a, 0, idx, out=torch.empty_like(src))",
     "index_add_": "x = a.clone()\nx.index_add_(0, idx, src)",
     "linspace": "torch.linspace(0.0, 1.0, 8, device=DEVICE)",
     "full": "torch.full((4, 4), 3.0, device=DEVICE)",
@@ -214,6 +216,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # Exclude recursive eigvals and invalid LDL factors on the RC wheel.
     # The native zeros_like factory honors explicit output memory formats.
     "iluvatar": 580,
+    "iluvatar_native_host": 582,
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
     "kunlunxin": 257,
@@ -245,6 +248,7 @@ EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     # The Iluvatar route calls CoreX's fused kernel for the shapes and dtypes
     # admitted by backends/iluvatar/fused_attention.h.
     "iluvatar": "iluvatar",
+    "iluvatar_native_host": "iluvatar",
     "kunlunxin": "kunlunxin",
     "metax": "flaggems",
     "apple": "none",

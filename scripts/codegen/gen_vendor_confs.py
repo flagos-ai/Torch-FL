@@ -2708,7 +2708,7 @@ METAX_FLAGGEMS_MEASURED = {
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
     "kunlunxin": frozenset({"index_add", "index_add_", "index_select"}),
-    "iluvatar": frozenset({"index_select"}),
+    "iluvatar": frozenset({"index_select", "index_select.out"}),
     "thead": frozenset(
         {
             "bmm.out",

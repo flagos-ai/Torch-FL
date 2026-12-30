@@ -3587,6 +3587,20 @@ def gen_flaggems_python_kernel(
         def tuple_call(n):
             return f'CallPythonOp_GenericTuple("{gems_func}", {ivalues}, {n})'
 
+    if op == "index_select" and typed:
+        # The ordinary FlagGems launch is not stream-ordered here (issue #120).
+        # A missing CoreX typed host must not silently take that path.
+        layout_prelude += (
+            "  auto on_miss = [&]() -> at::Tensor {\n"
+            "#if defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            '    TORCH_CHECK(false, "index_select(): Iluvatar requires a typed Native Host");\n'
+            "#else\n"
+            f"    return {gen_call};\n"
+            "#endif\n"
+            "  };\n"
+        )
+        gen_call = "on_miss()"
+
     if category == "source_call":
         # Composite plumbing already owns the device and alias contract. A
         # source call must return the original result without retagging it.
@@ -4190,6 +4204,10 @@ def gen_flaggems_out_adapters(funcs):
             ]
         elif vendor == "nvidia":
             lines.append(f"#if {nvidia_native}")
+        elif op == "index_select.out":
+            lines.append(
+                "#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)"
+            )
         elif vendor == "thead":
             lines.append(f"#if {thead_native}")
         elif op == "add.out":
