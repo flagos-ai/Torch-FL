@@ -57,6 +57,12 @@ FLAGOS_EXPORT void* FlagosMPSCommandQueue(Stream_t stream);
 // The runtime-owned queue behind the default stream, without creating it.
 FLAGOS_EXPORT void* FlagosMPSDefaultCommandQueue(void);
 
+// c10::Stream is a value type. These queues are owned by the runtime pool.
+FLAGOS_EXPORT Error_t FlagosMPSStreamFromPool(Stream_t* stream);
+
+// Submit an encoded MTLCommandBuffer and make it visible to stream waits.
+FLAGOS_EXPORT void FlagosMPSCommitCommandBuffer(Stream_t stream, void* buffer);
+
 // Records a completion sentinel for a producer that schedules work on the
 // stream's queue without handing back the MTLCommandBuffer it used, which is
 // what MPSGraph's asynchronous runs do.
@@ -73,6 +79,13 @@ FLAGOS_EXPORT void* FlagosMPSDefaultCommandQueue(void);
 //
 // A no-op when `stream` has no queue (no Metal device), like the accessor above.
 FLAGOS_EXPORT void FlagosMPSStreamSentinel(Stream_t stream);
+
+// The caching allocator only needs completion of work already submitted on a
+// stream. Its events retain the newest committed command buffer for queries.
+// EventDestroy releases this reference through the regular event storage.
+FLAGOS_EXPORT Error_t FlagosMPSAllocatorEventCreate(Event_t* event);
+FLAGOS_EXPORT Error_t FlagosMPSAllocatorEventRecord(Event_t event, Stream_t stream);
+FLAGOS_EXPORT Error_t FlagosMPSAllocatorEventQuery(Event_t event);
 
 // Drain queued work and invoke the caching allocator's exit hook. Called both
 // by the Python atexit path and as the final safety net for a process that

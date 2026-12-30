@@ -199,12 +199,6 @@ def _make(monkeypatch, vendor, *, flagcx_ok, native_ok, view_present=True):
             self._inner = object()
         return native_ok
 
-    def fake_hccl(self, store, rank, ws, timeout):
-        calls["native"] = True
-        if native_ok:
-            self._inner = object()
-        return native_ok
-
     def fake_mccl(self, store, rank, ws, timeout):
         calls["native"] = True
         if native_ok:
@@ -213,7 +207,6 @@ def _make(monkeypatch, vendor, *, flagcx_ok, native_ok, view_present=True):
 
     monkeypatch.setattr(pg.ProcessGroupFlagOS, "_try_build_flagcx", fake_flagcx)
     monkeypatch.setattr(pg.ProcessGroupFlagOS, "_try_build_nccl", fake_nccl)
-    monkeypatch.setattr(pg.ProcessGroupFlagOS, "_try_build_hccl", fake_hccl)
     monkeypatch.setattr(pg.ProcessGroupFlagOS, "_try_build_mccl", fake_mccl)
 
     # Fake torch_fl._C so _resolve_view finds (or misses) the view helper.
@@ -230,6 +223,7 @@ def _make(monkeypatch, vendor, *, flagcx_ok, native_ok, view_present=True):
     if torch_fl_pkg is not None:
         monkeypatch.setattr(torch_fl_pkg, "_C", fake_c, raising=False)
     monkeypatch.setenv("GEMS_VENDOR", vendor)
+    monkeypatch.setattr(pg._platform, "build_info", pg._platform.BuildInfo)
     return obj, calls, sentinel_view
 
 
@@ -245,6 +239,24 @@ def test_native_used_when_flagcx_unavailable(monkeypatch):
     obj._build_inner(None, 0, 1, None)
     assert calls["flagcx"] and calls["native"]
     assert obj._inner is not None
+
+
+@pytest.mark.parametrize("world_size", (1, 2))
+def test_nvidia_native_host_skips_torch_nccl(monkeypatch, world_size):
+    obj, calls, _ = _make(monkeypatch, "nvidia", flagcx_ok=False, native_ok=True)
+    build = pg._platform.BuildInfo(platform="cuda", native_hosts=True)
+    monkeypatch.setattr(pg._platform, "build_info", lambda: build)
+    if world_size == 1:
+        local_group = object()
+        monkeypatch.setattr(pg, "_SingleRankCollectives", lambda *_: local_group)
+        assert obj._build_inner(None, 0, world_size, None) is None
+        assert obj._inner is local_group
+        assert not calls["flagcx"]
+    else:
+        with pytest.raises(RuntimeError, match="require FlagCX"):
+            obj._build_inner(None, 0, world_size, None)
+        assert calls["flagcx"]
+    assert not calls["native"]
 
 
 def test_no_backend_raises(monkeypatch):
@@ -354,16 +366,12 @@ def test_flagcx_both_signatures_failing_warns_and_falls_back(monkeypatch):
         assert obj._try_build_flagcx("store", 0, 1, None) is False
 
 
-def test_ascend_uses_hccl_native(monkeypatch):
-    # ascend flagcx fails -> native hccl succeeds -> but view is None and ascend
-    # is not direct=True -> raise NotImplementedError (documents that only the
-    # FlagCX(cann) path is viable).
+def test_ascend_flagcx_consumes_flagos_storage(monkeypatch):
     obj, calls, _ = _make(
-        monkeypatch, "ascend", flagcx_ok=False, native_ok=True, view_present=False
+        monkeypatch, "ascend", flagcx_ok=True, native_ok=False, view_present=False
     )
-    with pytest.raises(NotImplementedError, match="no flagos->device view"):
-        obj._build_inner(None, 0, 1, None)
-    assert calls["native"]  # hccl was attempted
+    assert obj._build_inner(None, 0, 2, None) is None
+    assert calls["flagcx"]
 
 
 def test_enflame_profile():

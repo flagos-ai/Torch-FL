@@ -11,18 +11,27 @@
 // mudnn links against musart only -- no torch symbols -- so unlike the previous
 // at::musa::* passthroughs these kernels are independent of the torch version.
 
+#include "../../../common.h"
 #include "../../../generated/ops.h"
 #include <ATen/core/Tensor.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/ops/cross_entropy_loss_compositeimplicitautograd_dispatch.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/mul_compositeexplicitautograd_dispatch.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <c10/core/DefaultDtype.h>
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
+#include <torch/csrc/autograd/autograd.h>
+#include <torch/csrc/autograd/custom_function.h>
+#include <torch/library.h>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 #include "../mudnn_common.h"
@@ -30,6 +39,44 @@
 namespace at::native::flagos {
 
 namespace musa_ops = at::native::flagos::musa_ops;
+
+namespace {
+at::Tensor MusaFallbackToCPU(const at::Tensor& tensor, const char* op) {
+  TORCH_CHECK(CpuFallbackAllowed(), "MUSA operator does not permit CPU fallback: ", op);
+  return tensor.cpu();
+}
+
+std::optional<at::Scalar> HostFloatScalar(const at::Tensor& tensor,
+                                         const at::Tensor& other,
+                                         at::ScalarType compute_dtype) {
+  const auto dtype = tensor.scalar_type();
+  if (!tensor.is_privateuseone() || (dtype != at::kFloat && dtype != at::kBFloat16) ||
+      !other.is_cpu() || other.dim() != 0 || !other.is_floating_point() ||
+      tensor.is_conj() || tensor.is_neg() || at::result_type(tensor, other) != dtype) {
+    return std::nullopt;
+  }
+  // The Binary path would first convert the scalar to the compute dtype.
+  // Preserve that rounding before passing it to Unary::SetAlpha.
+  if (compute_dtype == at::kBFloat16) return at::Scalar(other.item<c10::BFloat16>());
+  if (compute_dtype == at::kFloat) return at::Scalar(other.item<float>());
+  return std::nullopt;
+}
+
+bool IsUnitAlpha(const at::Scalar& alpha) {
+  return (alpha.isFloatingPoint() || alpha.isIntegral(false)) &&
+      alpha.toDouble() == 1.0;
+}
+
+void RunFloatScalar(const at::Tensor& input, at::Tensor& out, const at::Scalar& value,
+                    musa_ops::mudnn::Unary::Mode mode, const char* tag) {
+  if (input.numel() == 0) return;
+  musa_ops::MudnnTensorWrapper source(input), destination(out);
+  musa_ops::mudnn::Unary op;
+  op.SetMode(mode);
+  op.SetAlpha(value.to<double>());
+  EXEC_MUDNN_CMD(tag, input, op.Run(_mudnn_h, destination.get(), source.get()));
+}
+}  // namespace
 
 at::Tensor ViewAsComplexKernelMusa(const at::Tensor& self) {
   return at::native::view_as_complex(self);
@@ -45,7 +92,7 @@ REGISTER_IMPL_TO_DISPATCHER(ViewAsRealFn, view_as_real_dispatcher, Backend::kMth
 
 at::Tensor AbsKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::abs(self.cpu()).to(self.device());
+    return at::abs(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -64,7 +111,7 @@ REGISTER_IMPL_TO_DISPATCHER(AbsFn, abs_dispatcher, Backend::kMthreads, AbsKernel
 
 at::Tensor SqrtKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::sqrt(self.cpu()).to(self.device());
+    return at::sqrt(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -83,7 +130,7 @@ REGISTER_IMPL_TO_DISPATCHER(SqrtFn, sqrt_dispatcher, Backend::kMthreads, SqrtKer
 
 at::Tensor RsqrtKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::rsqrt(self.cpu()).to(self.device());
+    return at::rsqrt(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -102,7 +149,7 @@ REGISTER_IMPL_TO_DISPATCHER(RsqrtFn, rsqrt_dispatcher, Backend::kMthreads, Rsqrt
 
 at::Tensor ExpKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::exp(self.cpu()).to(self.device());
+    return at::exp(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -121,7 +168,7 @@ REGISTER_IMPL_TO_DISPATCHER(ExpFn, exp_dispatcher, Backend::kMthreads, ExpKernel
 
 at::Tensor LogKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::log(self.cpu()).to(self.device());
+    return at::log(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -140,7 +187,7 @@ REGISTER_IMPL_TO_DISPATCHER(LogFn, log_dispatcher, Backend::kMthreads, LogKernel
 
 at::Tensor Log2KernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::log2(self.cpu()).to(self.device());
+    return at::log2(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -159,7 +206,7 @@ REGISTER_IMPL_TO_DISPATCHER(Log2Fn, log2_dispatcher, Backend::kMthreads, Log2Ker
 
 at::Tensor Log10KernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::log10(self.cpu()).to(self.device());
+    return at::log10(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -178,7 +225,7 @@ REGISTER_IMPL_TO_DISPATCHER(Log10Fn, log10_dispatcher, Backend::kMthreads, Log10
 
 at::Tensor Log1pKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::log1p(self.cpu()).to(self.device());
+    return at::log1p(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -197,7 +244,7 @@ REGISTER_IMPL_TO_DISPATCHER(Log1pFn, log1p_dispatcher, Backend::kMthreads, Log1p
 
 at::Tensor SinKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::sin(self.cpu()).to(self.device());
+    return at::sin(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -216,7 +263,7 @@ REGISTER_IMPL_TO_DISPATCHER(SinFn, sin_dispatcher, Backend::kMthreads, SinKernel
 
 at::Tensor CosKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::cos(self.cpu()).to(self.device());
+    return at::cos(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -235,7 +282,7 @@ REGISTER_IMPL_TO_DISPATCHER(CosFn, cos_dispatcher, Backend::kMthreads, CosKernel
 
 at::Tensor AcosKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::acos(self.cpu()).to(self.device());
+    return at::acos(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -254,7 +301,7 @@ REGISTER_IMPL_TO_DISPATCHER(AcosFn, acos_dispatcher, Backend::kMthreads, AcosKer
 
 at::Tensor AtanKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::atan(self.cpu()).to(self.device());
+    return at::atan(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -273,7 +320,7 @@ REGISTER_IMPL_TO_DISPATCHER(AtanFn, atan_dispatcher, Backend::kMthreads, AtanKer
 
 at::Tensor TanhKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::tanh(self.cpu()).to(self.device());
+    return at::tanh(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -292,7 +339,7 @@ REGISTER_IMPL_TO_DISPATCHER(TanhFn, tanh_dispatcher, Backend::kMthreads, TanhKer
 
 at::Tensor SigmoidKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::sigmoid(self.cpu()).to(self.device());
+    return at::sigmoid(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -311,7 +358,7 @@ REGISTER_IMPL_TO_DISPATCHER(SigmoidFn, sigmoid_dispatcher, Backend::kMthreads, S
 
 at::Tensor SiluKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::silu(self.cpu()).to(self.device());
+    return at::silu(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -330,7 +377,7 @@ REGISTER_IMPL_TO_DISPATCHER(SiluFn, silu_dispatcher, Backend::kMthreads, SiluKer
 
 at::Tensor ReluKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::relu(self.cpu()).to(self.device());
+    return at::relu(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -349,7 +396,7 @@ REGISTER_IMPL_TO_DISPATCHER(ReluFn, relu_dispatcher, Backend::kMthreads, ReluKer
 
 at::Tensor ReciprocalKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::reciprocal(self.cpu()).to(self.device());
+    return at::reciprocal(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -368,7 +415,7 @@ REGISTER_IMPL_TO_DISPATCHER(ReciprocalFn, reciprocal_dispatcher, Backend::kMthre
 
 at::Tensor ErfKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::erf(self.cpu()).to(self.device());
+    return at::erf(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -387,7 +434,7 @@ REGISTER_IMPL_TO_DISPATCHER(ErfFn, erf_dispatcher, Backend::kMthreads, ErfKernel
 
 at::Tensor FloorKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::floor(self.cpu()).to(self.device());
+    return at::floor(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -406,7 +453,7 @@ REGISTER_IMPL_TO_DISPATCHER(FloorFn, floor_dispatcher, Backend::kMthreads, Floor
 
 at::Tensor CeilKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::ceil(self.cpu()).to(self.device());
+    return at::ceil(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -425,7 +472,7 @@ REGISTER_IMPL_TO_DISPATCHER(CeilFn, ceil_dispatcher, Backend::kMthreads, CeilKer
 
 at::Tensor SignKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::sign(self.cpu()).to(self.device());
+    return at::sign(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -444,7 +491,7 @@ REGISTER_IMPL_TO_DISPATCHER(SignFn, sign_dispatcher, Backend::kMthreads, SignKer
 
 at::Tensor NegKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::neg(self.cpu()).to(self.device());
+    return at::neg(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -468,7 +515,7 @@ REGISTER_IMPL_TO_DISPATCHER(NegFn, neg_dispatcher, Backend::kMthreads, NegKernel
 
 at::Tensor TruncKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::trunc(self.cpu()).to(self.device());
+    return at::trunc(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -492,7 +539,7 @@ REGISTER_IMPL_TO_DISPATCHER(TruncFn, trunc_dispatcher, Backend::kMthreads, Trunc
 
 at::Tensor Expm1KernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::expm1(self.cpu()).to(self.device());
+    return at::expm1(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -522,10 +569,18 @@ at::Tensor Expm1KernelMusa(const at::Tensor& self) {
 REGISTER_IMPL_TO_DISPATCHER(Expm1Fn, expm1_dispatcher, Backend::kMthreads, Expm1KernelMusa)
 
 at::Tensor MulTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) {
-  if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
-      !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
+  const bool host_first = self.is_cpu();
+  const auto& tensor = host_first ? other : self;
+  const auto& host = host_first ? self : other;
+  if (auto scalar = HostFloatScalar(tensor, host, tensor.scalar_type())) {
+    auto out = at::empty(tensor.sizes(), tensor.options());
+    RunFloatScalar(tensor, out, *scalar, musa_ops::mudnn::Unary::Mode::MUL, "mul");
+    return out;
+  }
+  if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
+      !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::mul(self.cpu(), other.cpu()).to(fallback_device);
+    return at::mul(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -544,7 +599,8 @@ at::Tensor MulTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) 
   musa_ops::MudnnTensorWrapper t_other(other_b);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::Binary op;
-  op.SetMode(musa_ops::mudnn::Binary::Mode::MUL);
+  using Mode = musa_ops::mudnn::Binary::Mode;
+  op.SetMode(result_dtype == at::kBool ? Mode::LOGICAL_AND : Mode::MUL);
   EXEC_MUDNN_CMD(
       "mul", self_c,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_other.get()));
@@ -557,7 +613,7 @@ at::Tensor DivTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) 
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::div(self.cpu(), other.cpu()).to(fallback_device);
+    return at::div(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -592,7 +648,7 @@ at::Tensor MaximumKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::maximum(self.cpu(), other.cpu()).to(fallback_device);
+    return at::maximum(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -624,7 +680,7 @@ at::Tensor MinimumKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::minimum(self.cpu(), other.cpu()).to(fallback_device);
+    return at::minimum(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -656,7 +712,7 @@ at::Tensor RemainderTensorKernelMusa(const at::Tensor& self, const at::Tensor& o
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::remainder(self.cpu(), other.cpu()).to(fallback_device);
+    return at::remainder(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -688,7 +744,7 @@ at::Tensor FmodTensorKernelMusa(const at::Tensor& self, const at::Tensor& other)
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::fmod(self.cpu(), other.cpu()).to(fallback_device);
+    return at::fmod(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -720,7 +776,7 @@ at::Tensor PowTensorTensorKernelMusa(const at::Tensor& self, const at::Tensor& o
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::pow(self.cpu(), other.cpu()).to(fallback_device);
+    return at::pow(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -749,10 +805,18 @@ at::Tensor PowTensorTensorKernelMusa(const at::Tensor& self, const at::Tensor& o
 REGISTER_IMPL_TO_DISPATCHER(PowTensorTensorFn, pow_tensor_tensor_dispatcher, Backend::kMthreads, PowTensorTensorKernelMusa)
 
 at::Tensor AddTensorKernelMusa(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
+  if (IsUnitAlpha(alpha)) {
+    if (auto scalar = HostFloatScalar(self, other, self.scalar_type())) {
+      auto out = at::empty(self.sizes(), self.options());
+      RunFloatScalar(self, out, *scalar, musa_ops::mudnn::Unary::Mode::ADD, "add");
+      return out;
+    }
+  }
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::add(self.cpu(), other.cpu(), alpha).to(fallback_device);
+    return at::add(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__), alpha).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -786,10 +850,11 @@ at::Tensor AddTensorKernelMusa(const at::Tensor& self, const at::Tensor& other, 
 REGISTER_IMPL_TO_DISPATCHER(AddTensorFn, add_tensor_dispatcher, Backend::kMthreads, AddTensorKernelMusa)
 
 at::Tensor SubTensorKernelMusa(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::sub(self.cpu(), other.cpu(), alpha).to(fallback_device);
+    return at::sub(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__), alpha).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -824,10 +889,11 @@ REGISTER_IMPL_TO_DISPATCHER(SubTensorFn, sub_tensor_dispatcher, Backend::kMthrea
 
 at::Tensor& AddInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
-    auto cpu = self.cpu();
-    cpu.add_(other.cpu(), alpha);
+    auto cpu = MusaFallbackToCPU(self, __func__);
+    cpu.add_(MusaFallbackToCPU(other, __func__), alpha);
     self.copy_(cpu);
     return self;
   }
@@ -852,6 +918,18 @@ at::Tensor& AddInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other
       c10::canCast(result_dtype, self.scalar_type()),
       "result type ", result_dtype,
       " can't be cast to the desired output type ", self.scalar_type());
+  if (IsUnitAlpha(alpha) && self.is_non_overlapping_and_dense()) {
+    if (auto scalar = HostFloatScalar(self, other, result_dtype)) {
+      if (result_dtype == self.scalar_type()) {
+        RunFloatScalar(self, self, *scalar, musa_ops::mudnn::Unary::Mode::ADD, "add_");
+      } else {
+        auto wide = self.to(result_dtype);
+        RunFloatScalar(wide, wide, *scalar, musa_ops::mudnn::Unary::Mode::ADD, "add_");
+        self.copy_(wide);
+      }
+      return self;
+    }
+  }
   // A non-device operand (the wrapped number, a CPU tensor) has to be moved
   // before mudnn can read it; expand() to self's shape stays a view, and mudnn
   // reads 0-strides correctly, so broadcasting costs no allocation.
@@ -895,10 +973,11 @@ REGISTER_IMPL_TO_DISPATCHER(AddInplaceTensorFn, add_inplace_tensor_dispatcher, B
 
 at::Tensor& SubInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
-    auto cpu = self.cpu();
-    cpu.sub_(other.cpu(), alpha);
+    auto cpu = MusaFallbackToCPU(self, __func__);
+    cpu.sub_(MusaFallbackToCPU(other, __func__), alpha);
     self.copy_(cpu);
     return self;
   }
@@ -967,8 +1046,8 @@ REGISTER_IMPL_TO_DISPATCHER(SubInplaceTensorFn, sub_inplace_tensor_dispatcher, B
 at::Tensor& MulInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
-    auto cpu = self.cpu();
-    cpu.mul_(other.cpu());
+    auto cpu = MusaFallbackToCPU(self, __func__);
+    cpu.mul_(MusaFallbackToCPU(other, __func__));
     self.copy_(cpu);
     return self;
   }
@@ -1029,8 +1108,8 @@ REGISTER_IMPL_TO_DISPATCHER(MulInplaceTensorFn, mul_inplace_tensor_dispatcher, B
 at::Tensor& DivInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
-    auto cpu = self.cpu();
-    cpu.div_(other.cpu());
+    auto cpu = MusaFallbackToCPU(self, __func__);
+    cpu.div_(MusaFallbackToCPU(other, __func__));
     self.copy_(cpu);
     return self;
   }
@@ -1095,7 +1174,7 @@ at::Tensor EqTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::eq(self.cpu(), other.cpu()).to(fallback_device);
+    return at::eq(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1127,7 +1206,7 @@ at::Tensor NeTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::ne(self.cpu(), other.cpu()).to(fallback_device);
+    return at::ne(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1159,7 +1238,7 @@ at::Tensor LtTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::lt(self.cpu(), other.cpu()).to(fallback_device);
+    return at::lt(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1191,7 +1270,7 @@ at::Tensor GtTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::gt(self.cpu(), other.cpu()).to(fallback_device);
+    return at::gt(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1223,7 +1302,7 @@ at::Tensor LeTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::le(self.cpu(), other.cpu()).to(fallback_device);
+    return at::le(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1255,7 +1334,7 @@ at::Tensor GeTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::ge(self.cpu(), other.cpu()).to(fallback_device);
+    return at::ge(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1287,7 +1366,7 @@ at::Tensor LogicalAndKernelMusa(const at::Tensor& self, const at::Tensor& other)
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::logical_and(self.cpu(), other.cpu()).to(fallback_device);
+    return at::logical_and(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1319,7 +1398,7 @@ at::Tensor LogicalOrKernelMusa(const at::Tensor& self, const at::Tensor& other) 
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::logical_or(self.cpu(), other.cpu()).to(fallback_device);
+    return at::logical_or(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -1350,7 +1429,7 @@ REGISTER_IMPL_TO_DISPATCHER(LogicalOrFn, logical_or_dispatcher, Backend::kMthrea
 at::Tensor MulScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(at::result_type(self, other))) {
-    return at::mul(self.cpu(), other).to(self.device());
+    return at::mul(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1375,10 +1454,21 @@ at::Tensor MulScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) 
 
 REGISTER_IMPL_TO_DISPATCHER(MulScalarFn, mul_scalar_dispatcher, Backend::kMthreads, MulScalarKernelMusa)
 
+at::Tensor& MulInplaceScalarKernelMusa(at::Tensor& self, const at::Scalar& other) {
+  if (self.scalar_type() != at::kBFloat16 || !other.isFloatingPoint() ||
+      self.is_conj() || self.is_neg() || !self.is_non_overlapping_and_dense()) {
+    return at::compositeexplicitautograd::mul_(self, other);
+  }
+  RunFloatScalar(self, self, other, musa_ops::mudnn::Unary::Mode::MUL, "mul_");
+  return self;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(MulInplaceScalarFn, mul_inplace_scalar_dispatcher, Backend::kMthreads, MulInplaceScalarKernelMusa)
+
 at::Tensor DivScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(at::result_type(self, other))) {
-    return at::div(self.cpu(), other).to(self.device());
+    return at::div(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   if (at::isIntegralType(result_dtype, /*includeBool=*/true)) {
@@ -1409,7 +1499,7 @@ REGISTER_IMPL_TO_DISPATCHER(DivScalarFn, div_scalar_dispatcher, Backend::kMthrea
 at::Tensor PowTensorScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(at::result_type(self, other))) {
-    return at::pow(self.cpu(), other).to(self.device());
+    return at::pow(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1437,7 +1527,7 @@ REGISTER_IMPL_TO_DISPATCHER(PowTensorScalarFn, pow_tensor_scalar_dispatcher, Bac
 at::Tensor RemainderScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(at::result_type(self, other))) {
-    return at::remainder(self.cpu(), other).to(self.device());
+    return at::remainder(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1465,7 +1555,7 @@ REGISTER_IMPL_TO_DISPATCHER(RemainderScalarFn, remainder_scalar_dispatcher, Back
 at::Tensor FmodScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(at::result_type(self, other))) {
-    return at::fmod(self.cpu(), other).to(self.device());
+    return at::fmod(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1493,7 +1583,7 @@ REGISTER_IMPL_TO_DISPATCHER(FmodScalarFn, fmod_scalar_dispatcher, Backend::kMthr
 at::Tensor AddScalarKernelMusa(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(at::result_type(self, other))) {
-    return at::add(self.cpu(), other, alpha).to(self.device());
+    return at::add(MusaFallbackToCPU(self, __func__), other, alpha).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1521,7 +1611,7 @@ REGISTER_IMPL_TO_DISPATCHER(AddScalarFn, add_scalar_dispatcher, Backend::kMthrea
 at::Tensor SubScalarKernelMusa(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(at::result_type(self, other))) {
-    return at::sub(self.cpu(), other, alpha).to(self.device());
+    return at::sub(MusaFallbackToCPU(self, __func__), other, alpha).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1549,7 +1639,7 @@ REGISTER_IMPL_TO_DISPATCHER(SubScalarFn, sub_scalar_dispatcher, Backend::kMthrea
 at::Tensor EqScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(at::result_type(self, other))) {
-    return at::eq(self.cpu(), other).to(self.device());
+    return at::eq(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1577,7 +1667,7 @@ REGISTER_IMPL_TO_DISPATCHER(EqScalarFn, eq_scalar_dispatcher, Backend::kMthreads
 at::Tensor NeScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(at::result_type(self, other))) {
-    return at::ne(self.cpu(), other).to(self.device());
+    return at::ne(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1605,7 +1695,7 @@ REGISTER_IMPL_TO_DISPATCHER(NeScalarFn, ne_scalar_dispatcher, Backend::kMthreads
 at::Tensor LtScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(at::result_type(self, other))) {
-    return at::lt(self.cpu(), other).to(self.device());
+    return at::lt(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1633,7 +1723,7 @@ REGISTER_IMPL_TO_DISPATCHER(LtScalarFn, lt_scalar_dispatcher, Backend::kMthreads
 at::Tensor GtScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(at::result_type(self, other))) {
-    return at::gt(self.cpu(), other).to(self.device());
+    return at::gt(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1661,7 +1751,7 @@ REGISTER_IMPL_TO_DISPATCHER(GtScalarFn, gt_scalar_dispatcher, Backend::kMthreads
 at::Tensor LeScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(at::result_type(self, other))) {
-    return at::le(self.cpu(), other).to(self.device());
+    return at::le(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1689,7 +1779,7 @@ REGISTER_IMPL_TO_DISPATCHER(LeScalarFn, le_scalar_dispatcher, Backend::kMthreads
 at::Tensor GeScalarKernelMusa(const at::Tensor& self, const at::Scalar& other) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(at::result_type(self, other))) {
-    return at::ge(self.cpu(), other).to(self.device());
+    return at::ge(MusaFallbackToCPU(self, __func__), other).to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
   auto self_c = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
@@ -1721,6 +1811,8 @@ at::Tensor MmKernelMusa(const at::Tensor& self, const at::Tensor& mat2) {
   if (!musa_ops::MudnnSupportsMatmulDtype(mat2.scalar_type())) {
     musa_ops::MusaRaiseUnsupportedMatmulDtype("mm", mat2.scalar_type());
   }
+  at::Tensor empty_product;
+  if (TryEmptyMatmul(self, mat2, 2, empty_product)) return empty_product;
   std::vector<int64_t> out_shape = self.sizes().vec();
   out_shape.back() = mat2.size(-1);
   auto out = at::empty(out_shape, self.options());
@@ -1728,13 +1820,17 @@ at::Tensor MmKernelMusa(const at::Tensor& self, const at::Tensor& mat2) {
   // output holds no elements, so the allocation above is already the
   // answer. Return it on-device without launching.
   if (out.numel() == 0) return out;
-  auto self_c = self.contiguous();
-  auto mat2_c = mat2.contiguous();
+  const auto [self_c, trans_self] = musa_ops::MudnnMatmulInput(self);
+  const auto [mat2_c, trans_mat2] = musa_ops::MudnnMatmulInput(mat2);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::MatMul op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "mm");
+  const auto trans_status = op.SetTranspose(trans_self, trans_mat2);
+  TORCH_CHECK(trans_status == musa_ops::mudnn::Status::SUCCESS,
+              "mm: mudnn SetTranspose failed: ", musa_ops::MudnnStatusName(trans_status));
   EXEC_MUDNN_CMD(
       "mm", self,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_mat2.get(),
@@ -1751,6 +1847,8 @@ at::Tensor BmmKernelMusa(const at::Tensor& self, const at::Tensor& mat2) {
   if (!musa_ops::MudnnSupportsMatmulDtype(mat2.scalar_type())) {
     musa_ops::MusaRaiseUnsupportedMatmulDtype("bmm", mat2.scalar_type());
   }
+  at::Tensor empty_product;
+  if (TryEmptyMatmul(self, mat2, 3, empty_product)) return empty_product;
   std::vector<int64_t> out_shape = self.sizes().vec();
   out_shape.back() = mat2.size(-1);
   auto out = at::empty(out_shape, self.options());
@@ -1758,13 +1856,17 @@ at::Tensor BmmKernelMusa(const at::Tensor& self, const at::Tensor& mat2) {
   // output holds no elements, so the allocation above is already the
   // answer. Return it on-device without launching.
   if (out.numel() == 0) return out;
-  auto self_c = self.contiguous();
-  auto mat2_c = mat2.contiguous();
+  const auto [self_c, trans_self] = musa_ops::MudnnMatmulInput(self);
+  const auto [mat2_c, trans_mat2] = musa_ops::MudnnMatmulInput(mat2);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::BatchMatMul op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "bmm");
+  const auto trans_status = op.SetTranspose(trans_self, trans_mat2);
+  TORCH_CHECK(trans_status == musa_ops::mudnn::Status::SUCCESS,
+              "bmm: mudnn SetTranspose failed: ", musa_ops::MudnnStatusName(trans_status));
   EXEC_MUDNN_CMD(
       "bmm", self,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_mat2.get(),
@@ -1781,18 +1883,29 @@ at::Tensor& MmOutKernelMusa(const at::Tensor& self, const at::Tensor& mat2, at::
   if (!musa_ops::MudnnSupportsMatmulDtype(mat2.scalar_type())) {
     musa_ops::MusaRaiseUnsupportedMatmulDtype("mm.out", mat2.scalar_type());
   }
+  at::Tensor empty_product;
+  if (TryEmptyMatmul(self, mat2, 2, empty_product)) {
+    TORCH_CHECK(out.device() == self.device() && out.scalar_type() == self.scalar_type(),
+                "matmul output must have the same device and dtype as its operands");
+    if (!out.sizes().equals(empty_product.sizes())) out.resize_(empty_product.sizes());
+    return out.copy_(empty_product);
+  }
   std::vector<int64_t> out_shape = self.sizes().vec();
   out_shape.back() = mat2.size(-1);
   if (!out.sizes().equals(out_shape)) {
     out.resize_(out_shape);
   }
-  auto self_c = self.contiguous();
-  auto mat2_c = mat2.contiguous();
+  const auto [self_c, trans_self] = musa_ops::MudnnMatmulInput(self);
+  const auto [mat2_c, trans_mat2] = musa_ops::MudnnMatmulInput(mat2);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::MatMul op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "mm");
+  const auto trans_status = op.SetTranspose(trans_self, trans_mat2);
+  TORCH_CHECK(trans_status == musa_ops::mudnn::Status::SUCCESS,
+              "mm: mudnn SetTranspose failed: ", musa_ops::MudnnStatusName(trans_status));
   EXEC_MUDNN_CMD(
       "mm", self,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_mat2.get(),
@@ -1809,18 +1922,29 @@ at::Tensor& BmmOutKernelMusa(const at::Tensor& self, const at::Tensor& mat2, at:
   if (!musa_ops::MudnnSupportsMatmulDtype(mat2.scalar_type())) {
     musa_ops::MusaRaiseUnsupportedMatmulDtype("bmm.out", mat2.scalar_type());
   }
+  at::Tensor empty_product;
+  if (TryEmptyMatmul(self, mat2, 3, empty_product)) {
+    TORCH_CHECK(out.device() == self.device() && out.scalar_type() == self.scalar_type(),
+                "matmul output must have the same device and dtype as its operands");
+    if (!out.sizes().equals(empty_product.sizes())) out.resize_(empty_product.sizes());
+    return out.copy_(empty_product);
+  }
   std::vector<int64_t> out_shape = self.sizes().vec();
   out_shape.back() = mat2.size(-1);
   if (!out.sizes().equals(out_shape)) {
     out.resize_(out_shape);
   }
-  auto self_c = self.contiguous();
-  auto mat2_c = mat2.contiguous();
+  const auto [self_c, trans_self] = musa_ops::MudnnMatmulInput(self);
+  const auto [mat2_c, trans_mat2] = musa_ops::MudnnMatmulInput(mat2);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::BatchMatMul op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "bmm");
+  const auto trans_status = op.SetTranspose(trans_self, trans_mat2);
+  TORCH_CHECK(trans_status == musa_ops::mudnn::Status::SUCCESS,
+              "bmm: mudnn SetTranspose failed: ", musa_ops::MudnnStatusName(trans_status));
   EXEC_MUDNN_CMD(
       "bmm", self,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_mat2.get(),
@@ -1837,30 +1961,24 @@ at::Tensor SumDimIntlistKernelMusa(
     ::std::optional<at::ScalarType> dtype) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       (dtype.has_value() && !musa_ops::MudnnSupportsDtype(dtype.value()))) {
-    return at::sum(self.cpu(), dim, keepdim, dtype).to(self.device());
+    return at::sum(MusaFallbackToCPU(self, __func__), dim, keepdim, dtype).to(self.device());
   }
-  int64_t ndim = self.dim();
-  std::vector<int64_t> norm_dims;
-  if (dim.has_value() && !dim.value().empty()) {
-    for (int64_t d : dim.value()) norm_dims.push_back(d < 0 ? d + ndim : d);
+  const int64_t ndim = self.dim();
+  const auto dim_mask = at::native::make_dim_mask(dim, ndim);
+  std::vector<int> mudnn_dims;
+  if (dim.has_value() && !dim->empty()) {
+    mudnn_dims = musa_ops::ToMudnnDims(*dim, ndim);
   } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
+    // The mudnn descriptor represents a scalar as a one-element vector.
+    const int64_t rank = std::max(ndim, int64_t{1});
+    mudnn_dims.reserve(rank);
+    for (int64_t d = 0; d < rank; ++d) mudnn_dims.push_back(static_cast<int>(d));
   }
-  // aten's answer shape, and the *squeezed* shape mudnn must be handed. mudnn
-  // silently drops all but the first output element when the output still
-  // carries the reduced axes as extent-1 dims and the input is non-contiguous
-  // (measured on v3300: (4,5) stride (0,1) reduced over dim 0 into a [1,5]
-  // output writes only out[0]). Reducing into the squeezed shape is correct in
-  // every configuration probed, so keepdim is restored with a view afterwards.
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  auto squeezed_shape = self.sizes().vec();
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
-    squeezed_shape.erase(squeezed_shape.begin() + d);
-  }
+  // On a strided input, mudnn can write only the first output element when
+  // the output keeps the reduced axes. Restore those axes after reducing.
+  const auto squeezed_shape = at::native::shape_from_dim_mask(self, dim_mask, false);
+  const auto out_shape = keepdim ? at::native::shape_from_dim_mask(self, dim_mask, true)
+                                 : squeezed_shape;
 
   auto out_dtype = dtype.value_or(
       true && at::isIntegralType(self.scalar_type(), true)
@@ -1870,14 +1988,14 @@ at::Tensor SumDimIntlistKernelMusa(
   // mudnn multi-dim Reduce (more than one axis at a time) silently ignores
   // strides and reads the input as if contiguous (verified: (4,5) stride (0,1)
   // reduced over all dims gives 210 = sum(1..20) instead of 60 = 4*sum(1..5)).
-  // Single-dim reduces honour strides correctly, except on a fully-broadcast
-  // input (a 0-stride view of one element), where a single-dim reduce
-  // intermittently writes only out[0]. MudnnReduceNeedsContiguous catches
-  // that; together the two branches cover the stride bug, the SIGFPE and the
-  // partial write.
-  if (norm_dims.size() > 1 && !self_c.is_contiguous()) {
-    self_c = self_c.contiguous();
-  } else if (musa_ops::MudnnReduceNeedsContiguous(self_c)) {
+  // BF16 sums need the vendor Torch's contiguous input layout even for one
+  // axis. The strided kernel rounds some halfway values differently.
+  const bool contiguous_bf16_sum =
+      musa_ops::mudnn::Reduce::Mode::ADD == musa_ops::mudnn::Reduce::Mode::ADD &&
+      out_dtype == at::kBFloat16;
+  if (!self_c.is_contiguous() &&
+      (mudnn_dims.size() > 1 || contiguous_bf16_sum ||
+       musa_ops::MudnnReduceNeedsContiguous(self_c))) {
     self_c = self_c.contiguous();
   }
   auto out = at::empty(squeezed_shape, self.options().dtype(out_dtype));
@@ -1885,7 +2003,6 @@ at::Tensor SumDimIntlistKernelMusa(
   // output holds no elements, so the allocation above is already the
   // answer. Return it on-device without launching.
   if (out.numel() == 0) return keepdim ? out.view(out_shape) : out;
-  std::vector<int> mudnn_dims = musa_ops::ToMudnnDims(norm_dims, ndim);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_out(out);
@@ -1908,30 +2025,24 @@ at::Tensor MeanDimKernelMusa(
     ::std::optional<at::ScalarType> dtype) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       (dtype.has_value() && !musa_ops::MudnnSupportsDtype(dtype.value()))) {
-    return at::mean(self.cpu(), dim, keepdim, dtype).to(self.device());
+    return at::mean(MusaFallbackToCPU(self, __func__), dim, keepdim, dtype).to(self.device());
   }
-  int64_t ndim = self.dim();
-  std::vector<int64_t> norm_dims;
-  if (dim.has_value() && !dim.value().empty()) {
-    for (int64_t d : dim.value()) norm_dims.push_back(d < 0 ? d + ndim : d);
+  const int64_t ndim = self.dim();
+  const auto dim_mask = at::native::make_dim_mask(dim, ndim);
+  std::vector<int> mudnn_dims;
+  if (dim.has_value() && !dim->empty()) {
+    mudnn_dims = musa_ops::ToMudnnDims(*dim, ndim);
   } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
+    // The mudnn descriptor represents a scalar as a one-element vector.
+    const int64_t rank = std::max(ndim, int64_t{1});
+    mudnn_dims.reserve(rank);
+    for (int64_t d = 0; d < rank; ++d) mudnn_dims.push_back(static_cast<int>(d));
   }
-  // aten's answer shape, and the *squeezed* shape mudnn must be handed. mudnn
-  // silently drops all but the first output element when the output still
-  // carries the reduced axes as extent-1 dims and the input is non-contiguous
-  // (measured on v3300: (4,5) stride (0,1) reduced over dim 0 into a [1,5]
-  // output writes only out[0]). Reducing into the squeezed shape is correct in
-  // every configuration probed, so keepdim is restored with a view afterwards.
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  auto squeezed_shape = self.sizes().vec();
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
-    squeezed_shape.erase(squeezed_shape.begin() + d);
-  }
+  // On a strided input, mudnn can write only the first output element when
+  // the output keeps the reduced axes. Restore those axes after reducing.
+  const auto squeezed_shape = at::native::shape_from_dim_mask(self, dim_mask, false);
+  const auto out_shape = keepdim ? at::native::shape_from_dim_mask(self, dim_mask, true)
+                                 : squeezed_shape;
 
   auto out_dtype = dtype.value_or(
       false && at::isIntegralType(self.scalar_type(), true)
@@ -1941,14 +2052,14 @@ at::Tensor MeanDimKernelMusa(
   // mudnn multi-dim Reduce (more than one axis at a time) silently ignores
   // strides and reads the input as if contiguous (verified: (4,5) stride (0,1)
   // reduced over all dims gives 210 = sum(1..20) instead of 60 = 4*sum(1..5)).
-  // Single-dim reduces honour strides correctly, except on a fully-broadcast
-  // input (a 0-stride view of one element), where a single-dim reduce
-  // intermittently writes only out[0]. MudnnReduceNeedsContiguous catches
-  // that; together the two branches cover the stride bug, the SIGFPE and the
-  // partial write.
-  if (norm_dims.size() > 1 && !self_c.is_contiguous()) {
-    self_c = self_c.contiguous();
-  } else if (musa_ops::MudnnReduceNeedsContiguous(self_c)) {
+  // BF16 sums need the vendor Torch's contiguous input layout even for one
+  // axis. The strided kernel rounds some halfway values differently.
+  const bool contiguous_bf16_sum =
+      musa_ops::mudnn::Reduce::Mode::MEAN == musa_ops::mudnn::Reduce::Mode::ADD &&
+      out_dtype == at::kBFloat16;
+  if (!self_c.is_contiguous() &&
+      (mudnn_dims.size() > 1 || contiguous_bf16_sum ||
+       musa_ops::MudnnReduceNeedsContiguous(self_c))) {
     self_c = self_c.contiguous();
   }
   auto out = at::empty(squeezed_shape, self.options().dtype(out_dtype));
@@ -1956,7 +2067,6 @@ at::Tensor MeanDimKernelMusa(
   // output holds no elements, so the allocation above is already the
   // answer. Return it on-device without launching.
   if (out.numel() == 0) return keepdim ? out.view(out_shape) : out;
-  std::vector<int> mudnn_dims = musa_ops::ToMudnnDims(norm_dims, ndim);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_out(out);
@@ -1976,7 +2086,7 @@ at::Tensor SumKernelMusa(
     const at::Tensor& self, ::std::optional<at::ScalarType> dtype) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       (dtype.has_value() && !musa_ops::MudnnSupportsDtype(dtype.value()))) {
-    return at::sum(self.cpu(), dtype).to(self.device());
+    return at::sum(MusaFallbackToCPU(self, __func__), dtype).to(self.device());
   }
   auto out_dtype = dtype.value_or(
       true && at::isIntegralType(self.scalar_type(), true)
@@ -2028,7 +2138,7 @@ at::Tensor MeanKernelMusa(
     const at::Tensor& self, ::std::optional<at::ScalarType> dtype) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       (dtype.has_value() && !musa_ops::MudnnSupportsDtype(dtype.value()))) {
-    return at::mean(self.cpu(), dtype).to(self.device());
+    return at::mean(MusaFallbackToCPU(self, __func__), dtype).to(self.device());
   }
   auto out_dtype = dtype.value_or(
       false && at::isIntegralType(self.scalar_type(), true)
@@ -2076,9 +2186,89 @@ at::Tensor MeanKernelMusa(
 
 REGISTER_IMPL_TO_DISPATCHER(MeanFn, mean_dispatcher, Backend::kMthreads, MeanKernelMusa)
 
+namespace {
+using MusaCrossEntropy = musa_ops::mudnn::CrossEntropyLoss;
+
+void ConfigureMusaCrossEntropy(MusaCrossEntropy& op) {
+  using Status = musa_ops::mudnn::Status;
+  TORCH_CHECK(op.SetReductionMode(MusaCrossEntropy::ReductionMode::MEAN) == Status::SUCCESS &&
+              op.SetIgnoreIndex(-100) == Status::SUCCESS &&
+              op.SetLabelSmoothing(0.0) == Status::SUCCESS,
+              "cross_entropy_loss: muDNN configuration failed");
+}
+
+at::Tensor MusaCrossEntropyForward(const at::Tensor& input, const at::Tensor& labels) {
+  auto loss = at::empty({}, input.options());
+  musa_ops::MudnnTensorWrapper out(loss), source(input), target(labels);
+  musa_ops::mudnn::Tensor weight;
+  MusaCrossEntropy op;
+  ConfigureMusaCrossEntropy(op);
+  EXEC_MUDNN_CMD("cross_entropy_loss", input,
+                op.Run(_mudnn_h, out.get(), source.get(), target.get(),
+                       weight, musa_ops::MudnnWorkspaceFor(input)));
+  return loss;
+}
+
+class MusaCrossEntropyFunction : public torch::autograd::Function<MusaCrossEntropyFunction> {
+ public:
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx,
+                            const at::Tensor& input, const at::Tensor& labels) {
+    ctx->save_for_backward({input, labels});
+    return MusaCrossEntropyForward(input, labels);
+  }
+
+  static torch::autograd::variable_list backward(
+      torch::autograd::AutogradContext* ctx, torch::autograd::variable_list grads) {
+    const auto saved = ctx->get_saved_variables();
+    const auto& input = saved[0];
+    const auto& labels = saved[1];
+    if (at::GradMode::is_enabled()) {
+      auto loss = at::compositeimplicitautograd::cross_entropy_loss(input, labels);
+      auto higher = torch::autograd::grad({loss}, {input}, grads,
+                                         /*retain_graph=*/true, /*create_graph=*/true);
+      return {higher[0], at::Tensor()};
+    }
+    auto grad_input = at::empty(input.sizes(), input.options());
+    musa_ops::MudnnTensorWrapper out(grad_input), source(input), target(labels),
+        grad_output(grads[0]);
+    musa_ops::mudnn::Tensor weight;
+    MusaCrossEntropy op;
+    ConfigureMusaCrossEntropy(op);
+    EXEC_MUDNN_CMD("cross_entropy_loss_backward", input,
+                  op.RunBwd(_mudnn_h, out.get(), source.get(), grad_output.get(),
+                            target.get(), weight, musa_ops::MudnnWorkspaceFor(input)));
+    return {grad_input, at::Tensor()};
+  }
+};
+}  // namespace
+
+at::Tensor CrossEntropyLossKernelMusa(const at::Tensor& self, const at::Tensor& target,
+                    const std::optional<at::Tensor>& weight, int64_t reduction,
+                    c10::SymInt ignore_index, double label_smoothing) {
+  // Match the vendor's eager fused class-index loss using original logits.
+  // Other layouts, weights and reductions use ATen's differentiable composite.
+  if (GetBackendForOp("cross_entropy_loss") != Backend::kMthreads ||
+      !self.is_privateuseone() || self.device() != target.device() ||
+      self.is_nested() || target.is_nested() || self.has_names() || target.has_names() ||
+      self.scalar_type() != at::kFloat || target.scalar_type() != at::kLong ||
+      self.dim() != 2 || target.dim() != 1 || self.numel() == 0 ||
+      self.size(0) != target.size(0) || !self.is_contiguous() || !target.is_contiguous() ||
+      self.is_neg() || target.is_neg() ||
+      (weight && weight->defined()) || reduction != at::Reduction::Mean ||
+      ignore_index.maybe_as_int() != -100 || label_smoothing != 0.0 ||
+      self._fw_grad(0).defined()) {
+    return at::compositeimplicitautograd::cross_entropy_loss_symint(
+        self, target, weight, reduction, ignore_index, label_smoothing);
+  }
+  if (at::GradMode::is_enabled() && self.requires_grad()) {
+    return MusaCrossEntropyFunction::apply(self, target);
+  }
+  return MusaCrossEntropyForward(self, target);
+}
+
 at::Tensor GeluKernelMusa(const at::Tensor& self, c10::string_view approximate) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::gelu(self.cpu(), approximate).to(self.device());
+    return at::gelu(MusaFallbackToCPU(self, __func__), approximate).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2100,7 +2290,7 @@ REGISTER_IMPL_TO_DISPATCHER(GeluFn, gelu_dispatcher, Backend::kMthreads, GeluKer
 
 at::Tensor PrivSoftmaxKernelMusa(const at::Tensor& self, int64_t dim, bool half_to_float) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) || half_to_float) {
-    return at::_softmax(self.cpu(), dim, half_to_float).to(self.device());
+    return at::_softmax(MusaFallbackToCPU(self, __func__), dim, half_to_float).to(self.device());
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto out = at::empty(self.sizes(), self.options());
@@ -2124,7 +2314,7 @@ REGISTER_IMPL_TO_DISPATCHER(PrivSoftmaxFn, priv_softmax_dispatcher, Backend::kMt
 
 at::Tensor TanKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::tan(self.cpu()).to(self.device());
+    return at::tan(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2143,7 +2333,7 @@ REGISTER_IMPL_TO_DISPATCHER(TanFn, tan_dispatcher, Backend::kMthreads, TanKernel
 
 at::Tensor RoundKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::round(self.cpu()).to(self.device());
+    return at::round(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2162,7 +2352,7 @@ REGISTER_IMPL_TO_DISPATCHER(RoundFn, round_dispatcher, Backend::kMthreads, Round
 
 at::Tensor MishKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::mish(self.cpu()).to(self.device());
+    return at::mish(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2181,7 +2371,7 @@ REGISTER_IMPL_TO_DISPATCHER(MishFn, mish_dispatcher, Backend::kMthreads, MishKer
 
 at::Tensor HardswishKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::hardswish(self.cpu()).to(self.device());
+    return at::hardswish(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2200,7 +2390,7 @@ REGISTER_IMPL_TO_DISPATCHER(HardswishFn, hardswish_dispatcher, Backend::kMthread
 
 at::Tensor IsnanKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
-    return at::isnan(self.cpu()).to(self.device());
+    return at::isnan(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options().dtype(at::kBool));
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2219,7 +2409,7 @@ REGISTER_IMPL_TO_DISPATCHER(IsnanFn, isnan_dispatcher, Backend::kMthreads, Isnan
 
 at::Tensor IsinfKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
-    return at::isinf(self.cpu()).to(self.device());
+    return at::isinf(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options().dtype(at::kBool));
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2238,7 +2428,7 @@ REGISTER_IMPL_TO_DISPATCHER(IsinfFn, isinf_dispatcher, Backend::kMthreads, Isinf
 
 at::Tensor HardsigmoidKernelMusa(const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::hardsigmoid(self.cpu()).to(self.device());
+    return at::hardsigmoid(MusaFallbackToCPU(self, __func__)).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2259,7 +2449,7 @@ REGISTER_IMPL_TO_DISPATCHER(HardsigmoidFn, hardsigmoid_dispatcher, Backend::kMth
 
 at::Tensor LeakyReluKernelMusa(const at::Tensor& self, const at::Scalar& negative_slope) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::leaky_relu(self.cpu(), negative_slope).to(self.device());
+    return at::leaky_relu(MusaFallbackToCPU(self, __func__), negative_slope).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2284,7 +2474,7 @@ at::Tensor EluKernelMusa(
     const at::Scalar& input_scale) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       scale.to<double>() != 1.0 || input_scale.to<double>() != 1.0) {
-    return at::elu(self.cpu(), alpha, scale, input_scale)
+    return at::elu(MusaFallbackToCPU(self, __func__), alpha, scale, input_scale)
         .to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
@@ -2308,7 +2498,7 @@ at::Tensor SoftplusKernelMusa(
     const at::Scalar& beta,
     const at::Scalar& threshold) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::softplus(self.cpu(), beta, threshold).to(self.device());
+    return at::softplus(MusaFallbackToCPU(self, __func__), beta, threshold).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2332,7 +2522,7 @@ at::Tensor ClampKernelMusa(
     const ::std::optional<at::Scalar>& min,
     const ::std::optional<at::Scalar>& max) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::clamp(self.cpu(), min, max).to(self.device());
+    return at::clamp(MusaFallbackToCPU(self, __func__), min, max).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2357,7 +2547,7 @@ REGISTER_IMPL_TO_DISPATCHER(ClampFn, clamp_dispatcher, Backend::kMthreads, Clamp
 
 at::Tensor ClampMinKernelMusa(const at::Tensor& self, const at::Scalar& min) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::clamp_min(self.cpu(), min).to(self.device());
+    return at::clamp_min(MusaFallbackToCPU(self, __func__), min).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2378,7 +2568,7 @@ REGISTER_IMPL_TO_DISPATCHER(ClampMinFn, clamp_min_dispatcher, Backend::kMthreads
 
 at::Tensor ClampMaxKernelMusa(const at::Tensor& self, const at::Scalar& max) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::clamp_max(self.cpu(), max).to(self.device());
+    return at::clamp_max(MusaFallbackToCPU(self, __func__), max).to(self.device());
   }
   auto out = at::empty(self.sizes(), self.options());
   // mudnn rejects zero-element operands (NOT_SUPPORTED); an empty
@@ -2401,7 +2591,7 @@ at::Tensor LogicalXorKernelMusa(const at::Tensor& self, const at::Tensor& other)
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::logical_xor(self.cpu(), other.cpu()).to(fallback_device);
+    return at::logical_xor(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -2433,7 +2623,7 @@ at::Tensor FloorDivideKernelMusa(const at::Tensor& self, const at::Tensor& other
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::floor_divide(self.cpu(), other.cpu()).to(fallback_device);
+    return at::floor_divide(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
   auto result_dtype = at::result_type(self, other);
@@ -2464,8 +2654,8 @@ REGISTER_IMPL_TO_DISPATCHER(FloorDivideFn, floor_divide_dispatcher, Backend::kMt
 at::Tensor& FloorDivideInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
-    auto cpu = self.cpu();
-    cpu.floor_divide_(other.cpu());
+    auto cpu = MusaFallbackToCPU(self, __func__);
+    cpu.floor_divide_(MusaFallbackToCPU(other, __func__));
     self.copy_(cpu);
     return self;
   }
@@ -2528,7 +2718,7 @@ at::Tensor DivTensorModeKernelMusa(const at::Tensor& self, const at::Tensor& oth
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
-    return at::div(self.cpu(), other.cpu(), rounding_mode)
+    return at::div(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__), rounding_mode)
         .to(fallback_device);
   }
   auto compute_device = self.is_cpu() ? other.device() : self.device();
@@ -2565,8 +2755,8 @@ at::Tensor& DivInplaceTensorModeKernelMusa(at::Tensor& self, const at::Tensor& o
                     ::std::optional<c10::string_view> rounding_mode) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
-    auto cpu = self.cpu();
-    cpu.div_(other.cpu(), rounding_mode);
+    auto cpu = MusaFallbackToCPU(self, __func__);
+    cpu.div_(MusaFallbackToCPU(other, __func__), rounding_mode);
     self.copy_(cpu);
     return self;
   }
@@ -2631,7 +2821,7 @@ REGISTER_IMPL_TO_DISPATCHER(DivInplaceTensorModeFn, div_inplace_tensor_mode_disp
 at::Tensor SigmoidBackwardKernelMusa(const at::Tensor& grad_output, const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::sigmoid_backward(grad_output.cpu(), self.cpu()).to(grad_output.device());
+    return at::sigmoid_backward(MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(self, __func__)).to(grad_output.device());
   }
   auto result_dtype = at::result_type(grad_output, self);
   auto grad_c = grad_output.scalar_type() == result_dtype
@@ -2663,7 +2853,7 @@ REGISTER_IMPL_TO_DISPATCHER(SigmoidBackwardFn, sigmoid_backward_dispatcher, Back
 at::Tensor TanhBackwardKernelMusa(const at::Tensor& grad_output, const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::tanh_backward(grad_output.cpu(), self.cpu()).to(grad_output.device());
+    return at::tanh_backward(MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(self, __func__)).to(grad_output.device());
   }
   auto result_dtype = at::result_type(grad_output, self);
   auto grad_c = grad_output.scalar_type() == result_dtype
@@ -2695,7 +2885,7 @@ REGISTER_IMPL_TO_DISPATCHER(TanhBackwardFn, tanh_backward_dispatcher, Backend::k
 at::Tensor SiluBackwardKernelMusa(const at::Tensor& grad_output, const at::Tensor& self) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::silu_backward(grad_output.cpu(), self.cpu()).to(grad_output.device());
+    return at::silu_backward(MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(self, __func__)).to(grad_output.device());
   }
   auto result_dtype = at::result_type(grad_output, self);
   auto grad_c = grad_output.scalar_type() == result_dtype
@@ -2730,7 +2920,7 @@ at::Tensor GeluBackwardKernelMusa(
     c10::string_view approximate) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::gelu_backward(grad_output.cpu(), self.cpu(), approximate)
+    return at::gelu_backward(MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(self, __func__), approximate)
         .to(grad_output.device());
   }
   auto result_dtype = at::result_type(grad_output, self);
@@ -2768,7 +2958,7 @@ at::Tensor ThresholdBackwardKernelMusa(
     const at::Scalar& threshold) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::threshold_backward(grad_output.cpu(), self.cpu(), threshold)
+    return at::threshold_backward(MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(self, __func__), threshold)
         .to(grad_output.device());
   }
   auto result_dtype = at::result_type(grad_output, self);
@@ -2811,7 +3001,7 @@ at::Tensor LeakyReluBackwardKernelMusa(
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
     return at::leaky_relu_backward(
-               grad_output.cpu(), self.cpu(), negative_slope, self_is_result)
+               MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(self, __func__), negative_slope, self_is_result)
         .to(grad_output.device());
   }
   auto result_dtype = at::result_type(grad_output, self);
@@ -2854,7 +3044,7 @@ at::Tensor AddcmulKernelMusa(
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(tensor1.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(tensor2.scalar_type())) {
-    return at::addcmul(self.cpu(), tensor1.cpu(), tensor2.cpu(), value)
+    return at::addcmul(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(tensor1, __func__), MusaFallbackToCPU(tensor2, __func__), value)
         .to(self.device());
   }
   auto result_dtype = at::result_type(self, tensor1);
@@ -2900,7 +3090,7 @@ at::Tensor AddcdivKernelMusa(
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(tensor1.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(tensor2.scalar_type())) {
-    return at::addcdiv(self.cpu(), tensor1.cpu(), tensor2.cpu(), value)
+    return at::addcdiv(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(tensor1, __func__), MusaFallbackToCPU(tensor2, __func__), value)
         .to(self.device());
   }
   auto result_dtype = at::result_type(self, tensor1);
@@ -2945,7 +3135,7 @@ at::Tensor WhereSelfKernelMusa(
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type()) ||
       condition.scalar_type() != at::kBool) {
-    return at::where(condition.cpu(), self.cpu(), other.cpu())
+    return at::where(MusaFallbackToCPU(condition, __func__), MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__))
         .to(self.device());
   }
   auto result_dtype = at::result_type(self, other);
@@ -3000,7 +3190,7 @@ at::Tensor& WhereSelfOutKernelMusa(
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsDtype(other.scalar_type()) ||
       condition.scalar_type() != at::kBool) {
-    auto host = at::where(condition.cpu(), self.cpu(), other.cpu());
+    auto host = at::where(MusaFallbackToCPU(condition, __func__), MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__));
     if (!out.sizes().equals(host.sizes())) {
       out.resize_(host.sizes());
     }
@@ -3065,6 +3255,7 @@ at::Tensor AddmmKernelMusa(
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::MatMul op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "addmm");
 
   const bool self_is_out_shaped = self.sizes().equals(out_shape);
   const bool self_is_vector =
@@ -3138,6 +3329,7 @@ at::Tensor BaddbmmKernelMusa(
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::BatchMatMul op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "baddbmm");
 
   const bool self_is_out_shaped = self.sizes().equals(out_shape);
   const bool self_is_vector =
@@ -3184,7 +3376,7 @@ REGISTER_IMPL_TO_DISPATCHER(BaddbmmFn, baddbmm_dispatcher, Backend::kMthreads, B
 
 at::Tensor PrivLogSoftmaxKernelMusa(const at::Tensor& self, int64_t dim, bool half_to_float) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) || half_to_float) {
-    return at::_log_softmax(self.cpu(), dim, half_to_float).to(self.device());
+    return at::_log_softmax(MusaFallbackToCPU(self, __func__), dim, half_to_float).to(self.device());
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto out = at::empty(self.sizes(), self.options());
@@ -3214,7 +3406,7 @@ at::Tensor PrivSoftmaxBackwardDataKernelMusa(
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(output.scalar_type()) ||
       input_dtype != grad_output.scalar_type()) {
-    return at::_softmax_backward_data(grad_output.cpu(), output.cpu(), dim, input_dtype)
+    return at::_softmax_backward_data(MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(output, __func__), dim, input_dtype)
         .to(grad_output.device());
   }
   int64_t d = dim < 0 ? dim + output.dim() : dim;
@@ -3246,7 +3438,7 @@ at::Tensor PrivLogSoftmaxBackwardDataKernelMusa(
   if (!musa_ops::MudnnSupportsArithmeticDtype(grad_output.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(output.scalar_type()) ||
       input_dtype != grad_output.scalar_type()) {
-    return at::_log_softmax_backward_data(grad_output.cpu(), output.cpu(), dim, input_dtype)
+    return at::_log_softmax_backward_data(MusaFallbackToCPU(grad_output, __func__), MusaFallbackToCPU(output, __func__), dim, input_dtype)
         .to(grad_output.device());
   }
   int64_t d = dim < 0 ? dim + output.dim() : dim;
@@ -3273,7 +3465,7 @@ REGISTER_IMPL_TO_DISPATCHER(PrivLogSoftmaxBackwardDataFn, priv_log_softmax_backw
 at::Tensor AmaxKernelMusa(
     const at::Tensor& self, at::IntArrayRef dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::amax(self.cpu(), dim, keepdim).to(self.device());
+    return at::amax(MusaFallbackToCPU(self, __func__), dim, keepdim).to(self.device());
   }
   int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
@@ -3321,7 +3513,7 @@ REGISTER_IMPL_TO_DISPATCHER(AmaxFn, amax_dispatcher, Backend::kMthreads, AmaxKer
 at::Tensor AminKernelMusa(
     const at::Tensor& self, at::IntArrayRef dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::amin(self.cpu(), dim, keepdim).to(self.device());
+    return at::amin(MusaFallbackToCPU(self, __func__), dim, keepdim).to(self.device());
   }
   int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
@@ -3373,7 +3565,7 @@ at::Tensor ProdDimIntKernelMusa(
     ::std::optional<at::ScalarType> dtype) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       (dtype.has_value() && !musa_ops::MudnnSupportsArithmeticDtype(dtype.value()))) {
-    return at::prod(self.cpu(), dim, keepdim, dtype).to(self.device());
+    return at::prod(MusaFallbackToCPU(self, __func__), dim, keepdim, dtype).to(self.device());
   }
   int64_t ndim = self.dim();
   int64_t d = dim < 0 ? dim + ndim : dim;
@@ -3410,7 +3602,7 @@ REGISTER_IMPL_TO_DISPATCHER(ProdDimIntFn, prod_dim_int_dispatcher, Backend::kMth
 
 at::Tensor AnyDimKernelMusa(const at::Tensor& self, int64_t dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
-    return at::any(self.cpu(), dim, keepdim).to(self.device());
+    return at::any(MusaFallbackToCPU(self, __func__), dim, keepdim).to(self.device());
   }
   int64_t ndim = self.dim();
   int64_t d = dim < 0 ? dim + ndim : dim;
@@ -3444,7 +3636,7 @@ REGISTER_IMPL_TO_DISPATCHER(AnyDimFn, any_dim_dispatcher, Backend::kMthreads, An
 
 at::Tensor AllDimKernelMusa(const at::Tensor& self, int64_t dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
-    return at::all(self.cpu(), dim, keepdim).to(self.device());
+    return at::all(MusaFallbackToCPU(self, __func__), dim, keepdim).to(self.device());
   }
   int64_t ndim = self.dim();
   int64_t d = dim < 0 ? dim + ndim : dim;
@@ -3483,7 +3675,7 @@ at::Tensor VarCorrectionKernelMusa(
     bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !at::isFloatingType(self.scalar_type())) {
-    return at::var(self.cpu(), dim, correction, keepdim).to(self.device());
+    return at::var(MusaFallbackToCPU(self, __func__), dim, correction, keepdim).to(self.device());
   }
   int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
@@ -3538,7 +3730,7 @@ at::Tensor StdCorrectionKernelMusa(
     bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !at::isFloatingType(self.scalar_type())) {
-    return at::std(self.cpu(), dim, correction, keepdim).to(self.device());
+    return at::std(MusaFallbackToCPU(self, __func__), dim, correction, keepdim).to(self.device());
   }
   int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
@@ -3597,7 +3789,7 @@ at::Tensor LinalgVectorNormKernelMusa(
       !at::isFloatingType(self.scalar_type()) ||
       (dtype.has_value() && dtype.value() != self.scalar_type()) ||
       ord_d == 0.0 || !std::isfinite(ord_d)) {
-    return at::linalg_vector_norm(self.cpu(), ord, dim, keepdim, dtype).to(self.device());
+    return at::linalg_vector_norm(MusaFallbackToCPU(self, __func__), ord, dim, keepdim, dtype).to(self.device());
   }
   int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
@@ -3652,10 +3844,10 @@ REGISTER_IMPL_TO_DISPATCHER(LinalgVectorNormFn, linalg_vector_norm_dispatcher, B
   if (!musa_ops::MudnnSupportsArithmeticDtype(input.scalar_type()) ||
       input.scalar_type() != at::kFloat || normalized_shape.empty()) {
     auto r = at::native_layer_norm(
-        input.cpu(), normalized_shape,
-        weight.has_value() ? ::std::optional<at::Tensor>(weight.value().cpu())
+        MusaFallbackToCPU(input, __func__), normalized_shape,
+        weight.has_value() ? ::std::optional<at::Tensor>(MusaFallbackToCPU(weight.value(), __func__))
                            : ::std::nullopt,
-        bias.has_value() ? ::std::optional<at::Tensor>(bias.value().cpu())
+        bias.has_value() ? ::std::optional<at::Tensor>(MusaFallbackToCPU(bias.value(), __func__))
                          : ::std::nullopt,
         eps);
     return ::std::make_tuple(::std::get<0>(r).to(input.device()),
@@ -3721,10 +3913,10 @@ REGISTER_IMPL_TO_DISPATCHER(NativeLayerNormFn, native_layer_norm_dispatcher, Bac
   if (!musa_ops::MudnnSupportsArithmeticDtype(input.scalar_type()) ||
       input.scalar_type() != at::kFloat || normalized_shape.empty()) {
     auto r = at::native_layer_norm_backward(
-        grad_out.cpu(), input.cpu(), normalized_shape, mean.cpu(), rstd.cpu(),
-        weight.has_value() ? ::std::optional<at::Tensor>(weight.value().cpu())
+        MusaFallbackToCPU(grad_out, __func__), MusaFallbackToCPU(input, __func__), normalized_shape, MusaFallbackToCPU(mean, __func__), MusaFallbackToCPU(rstd, __func__),
+        weight.has_value() ? ::std::optional<at::Tensor>(MusaFallbackToCPU(weight.value(), __func__))
                            : ::std::nullopt,
-        bias.has_value() ? ::std::optional<at::Tensor>(bias.value().cpu())
+        bias.has_value() ? ::std::optional<at::Tensor>(MusaFallbackToCPU(bias.value(), __func__))
                          : ::std::nullopt,
         output_mask);
     auto to_dev = [&](const at::Tensor& t) {
@@ -3794,7 +3986,7 @@ at::Tensor CatKernelMusa(const at::ITensorListRef& tensors, int64_t dim) {
     // and dtype come from a host concat of zero-element operands (no data
     // moves) and the result is placed back on the device.
     std::vector<at::Tensor> cpu_empty;
-    for (const auto& t : ins) cpu_empty.push_back(t.cpu());
+    for (const auto& t : ins) cpu_empty.push_back(MusaFallbackToCPU(t, __func__));
     return at::cat(cpu_empty, dim).to(ins[0].device());
   }
   bool ok = true;
@@ -3807,7 +3999,7 @@ at::Tensor CatKernelMusa(const at::ITensorListRef& tensors, int64_t dim) {
   }
   if (!ok) {
     std::vector<at::Tensor> cpu_ins;
-    for (const auto& t : kept) cpu_ins.push_back(t.cpu());
+    for (const auto& t : kept) cpu_ins.push_back(MusaFallbackToCPU(t, __func__));
     return at::cat(cpu_ins, dim).to(kept[0].device());
   }
   int64_t ndim = kept[0].dim();
@@ -3863,7 +4055,7 @@ at::Tensor StackKernelMusa(at::TensorList tensors, int64_t dim) {
     // and dtype come from a host concat of zero-element operands (no data
     // moves) and the result is placed back on the device.
     std::vector<at::Tensor> cpu_empty;
-    for (const auto& t : ins) cpu_empty.push_back(t.cpu());
+    for (const auto& t : ins) cpu_empty.push_back(MusaFallbackToCPU(t, __func__));
     return at::cat(cpu_empty, dim).to(ins[0].device());
   }
   bool ok = true;
@@ -3876,7 +4068,7 @@ at::Tensor StackKernelMusa(at::TensorList tensors, int64_t dim) {
   }
   if (!ok) {
     std::vector<at::Tensor> cpu_ins;
-    for (const auto& t : kept) cpu_ins.push_back(t.cpu());
+    for (const auto& t : kept) cpu_ins.push_back(MusaFallbackToCPU(t, __func__));
     return at::cat(cpu_ins, dim).to(kept[0].device());
   }
   int64_t ndim = kept[0].dim();
@@ -3919,7 +4111,7 @@ at::Tensor GatherKernelMusa(
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       index.scalar_type() != at::kLong || sparse_grad ||
       index.device() != self.device()) {
-    return at::gather(self.cpu(), dim, index.cpu(), sparse_grad)
+    return at::gather(MusaFallbackToCPU(self, __func__), dim, MusaFallbackToCPU(index, __func__), sparse_grad)
         .to(self.device());
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
@@ -3950,7 +4142,7 @@ at::Tensor IndexSelectKernelMusa(
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       index.scalar_type() != at::kLong || index.dim() > 1 ||
       index.device() != self.device()) {
-    return at::index_select(self.cpu(), dim, index.cpu()).to(self.device());
+    return at::index_select(MusaFallbackToCPU(self, __func__), dim, MusaFallbackToCPU(index, __func__)).to(self.device());
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto self_c = self.contiguous();
@@ -3988,7 +4180,7 @@ at::Tensor EmbeddingKernelMusa(
        indices.scalar_type() != at::kInt) ||
       sparse || indices.device() != weight.device()) {
     return at::embedding(
-               weight.cpu(), indices.cpu(), padding_idx, scale_grad_by_freq,
+               MusaFallbackToCPU(weight, __func__), MusaFallbackToCPU(indices, __func__), padding_idx, scale_grad_by_freq,
                sparse)
         .to(weight.device());
   }
@@ -4031,7 +4223,7 @@ at::Tensor ScatterSrcKernelMusa(
       index.scalar_type() != at::kLong ||
       index.device() != self.device() ||
       src.device() != self.device()) {
-    return at::scatter(self.cpu(), dim, index.cpu(), src.cpu())
+    return at::scatter(MusaFallbackToCPU(self, __func__), dim, MusaFallbackToCPU(index, __func__), MusaFallbackToCPU(src, __func__))
         .to(self.device());
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
@@ -4061,7 +4253,7 @@ at::Tensor ScatterValueKernelMusa(
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       index.scalar_type() != at::kLong ||
       index.device() != self.device()) {
-    return at::scatter(self.cpu(), dim, index.cpu(), value)
+    return at::scatter(MusaFallbackToCPU(self, __func__), dim, MusaFallbackToCPU(index, __func__), value)
         .to(self.device());
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
@@ -4094,7 +4286,7 @@ at::Tensor ScatterAddKernelMusa(
       index.scalar_type() != at::kLong ||
       index.device() != self.device() ||
       src.device() != self.device()) {
-    return at::scatter_add(self.cpu(), dim, index.cpu(), src.cpu())
+    return at::scatter_add(MusaFallbackToCPU(self, __func__), dim, MusaFallbackToCPU(index, __func__), MusaFallbackToCPU(src, __func__))
         .to(self.device());
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
@@ -4118,7 +4310,7 @@ REGISTER_IMPL_TO_DISPATCHER(ScatterAddFn, scatter_add_dispatcher, Backend::kMthr
 
 at::Tensor& FillInplaceScalarKernelMusa(at::Tensor& self, const at::Scalar& value) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) || !self.is_contiguous()) {
-    auto cpu = self.cpu();
+    auto cpu = MusaFallbackToCPU(self, __func__);
     cpu.fill_(value);
     self.copy_(cpu);
     return self;
@@ -4141,7 +4333,7 @@ REGISTER_IMPL_TO_DISPATCHER(FillInplaceScalarFn, fill_inplace_scalar_dispatcher,
 
 at::Tensor& ZeroInplaceKernelMusa(at::Tensor& self) {
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) || !self.is_contiguous()) {
-    auto cpu = self.cpu();
+    auto cpu = MusaFallbackToCPU(self, __func__);
     cpu.zero_();
     self.copy_(cpu);
     return self;
@@ -4169,7 +4361,7 @@ at::Tensor MaskedFillScalarKernelMusa(
   if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
       mask.scalar_type() != at::kBool ||
       mask.device() != self.device()) {
-    return at::masked_fill(self.cpu(), mask.cpu(), value).to(self.device());
+    return at::masked_fill(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(mask, __func__), value).to(self.device());
   }
   auto out_shape = at::infer_size(self.sizes(), mask.sizes());
   auto out = self.expand(out_shape).contiguous();
@@ -4200,7 +4392,7 @@ REGISTER_IMPL_TO_DISPATCHER(MaskedFillScalarFn, masked_fill_scalar_dispatcher, B
   bool topk_dtype = st == at::kFloat || st == at::kHalf ||
                     st == at::kBFloat16 || st == at::kDouble || st == at::kInt;
   if (!musa_ops::MudnnSupportsDtype(st) || !topk_dtype) {
-    auto r = at::topk(self.cpu(), k, dim, largest, sorted);
+    auto r = at::topk(MusaFallbackToCPU(self, __func__), k, dim, largest, sorted);
     return std::make_tuple(
         std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
   }
@@ -4232,10 +4424,27 @@ REGISTER_IMPL_TO_DISPATCHER(TopkFn, topk_dispatcher, Backend::kMthreads, TopkKer
     const at::Tensor& self,
     int64_t dim,
     bool descending) {
-  if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
-    auto r = at::sort(self.cpu(), dim, descending);
-    return std::make_tuple(
-        std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
+  const auto strides = self.is_non_overlapping_and_dense()
+      ? self.strides().vec()
+      : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {
+    at::maybe_wrap_dim(dim, self.dim());
+    return {at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))};
+  }
+  auto restore_layout = [&](const at::Tensor& tensor) {
+    if (tensor.device() == self.device() && tensor.strides().equals(strides)) {
+      return tensor;
+    }
+    auto out = at::empty_strided(tensor.sizes(), strides, tensor.options().device(self.device()));
+    out.copy_(tensor);
+    return out;
+  };
+
+  if (self.scalar_type() == at::kBool ||
+      !musa_ops::MudnnSupportsDtype(self.scalar_type())) {
+    auto r = at::sort(MusaFallbackToCPU(self, __func__), dim, descending);
+    return {restore_layout(std::get<0>(r)), restore_layout(std::get<1>(r))};
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto self_c = self.contiguous();
@@ -4253,7 +4462,8 @@ REGISTER_IMPL_TO_DISPATCHER(TopkFn, topk_dispatcher, Backend::kMthreads, TopkKer
       "sort", self,
       op.Run(_mudnn_h, t_values.get(), t_indices.get(), t_self.get(),
              musa_ops::MudnnWorkspaceFor(values)));
-  return std::make_tuple(values, indices);
+
+  return {restore_layout(values), restore_layout(indices)};
 }
 
 REGISTER_IMPL_TO_DISPATCHER(SortFn, sort_dispatcher, Backend::kMthreads, SortKernelMusa)
@@ -4263,10 +4473,27 @@ REGISTER_IMPL_TO_DISPATCHER(SortFn, sort_dispatcher, Backend::kMthreads, SortKer
     ::std::optional<bool> stable,
     int64_t dim,
     bool descending) {
-  if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
-    auto r = at::sort(self.cpu(), stable, dim, descending);
-    return std::make_tuple(
-        std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
+  const auto strides = self.is_non_overlapping_and_dense()
+      ? self.strides().vec()
+      : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {
+    at::maybe_wrap_dim(dim, self.dim());
+    return {at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))};
+  }
+  auto restore_layout = [&](const at::Tensor& tensor) {
+    if (tensor.device() == self.device() && tensor.strides().equals(strides)) {
+      return tensor;
+    }
+    auto out = at::empty_strided(tensor.sizes(), strides, tensor.options().device(self.device()));
+    out.copy_(tensor);
+    return out;
+  };
+
+  if (self.scalar_type() == at::kBool ||
+      !musa_ops::MudnnSupportsDtype(self.scalar_type())) {
+    auto r = at::sort(MusaFallbackToCPU(self, __func__), stable, dim, descending);
+    return {restore_layout(std::get<0>(r)), restore_layout(std::get<1>(r))};
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto self_c = self.contiguous();
@@ -4284,7 +4511,8 @@ REGISTER_IMPL_TO_DISPATCHER(SortFn, sort_dispatcher, Backend::kMthreads, SortKer
       "sort", self,
       op.Run(_mudnn_h, t_values.get(), t_indices.get(), t_self.get(),
              musa_ops::MudnnWorkspaceFor(values)));
-  return std::make_tuple(values, indices);
+
+  return {restore_layout(values), restore_layout(indices)};
 }
 
 REGISTER_IMPL_TO_DISPATCHER(SortStableFn, sort_stable_dispatcher, Backend::kMthreads, SortStableKernelMusa)
@@ -4295,7 +4523,7 @@ at::Tensor CumsumKernelMusa(
     ::std::optional<at::ScalarType> dtype) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       (dtype.has_value() && !musa_ops::MudnnSupportsArithmeticDtype(dtype.value()))) {
-    return at::cumsum(self.cpu(), dim, dtype).to(self.device());
+    return at::cumsum(MusaFallbackToCPU(self, __func__), dim, dtype).to(self.device());
   }
   auto acc = dtype.has_value() ? dtype.value() : self.scalar_type();
   auto self_c = self.to(acc).contiguous();
@@ -4326,7 +4554,7 @@ at::Tensor CumprodKernelMusa(
     ::std::optional<at::ScalarType> dtype) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       (dtype.has_value() && !musa_ops::MudnnSupportsArithmeticDtype(dtype.value()))) {
-    return at::cumprod(self.cpu(), dim, dtype).to(self.device());
+    return at::cumprod(MusaFallbackToCPU(self, __func__), dim, dtype).to(self.device());
   }
   auto acc = dtype.has_value() ? dtype.value() : self.scalar_type();
   auto self_c = self.to(acc).contiguous();
@@ -4354,7 +4582,7 @@ REGISTER_IMPL_TO_DISPATCHER(CumprodFn, cumprod_dispatcher, Backend::kMthreads, C
 ::std::tuple<at::Tensor, at::Tensor> MaxDimKernelMusa(
     const at::Tensor& self, int64_t dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    auto r = at::max(self.cpu(), dim, keepdim);
+    auto r = at::max(MusaFallbackToCPU(self, __func__), dim, keepdim);
     return std::make_tuple(
         std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
   }
@@ -4395,7 +4623,7 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kMthreads, Ma
 ::std::tuple<at::Tensor, at::Tensor> MinDimKernelMusa(
     const at::Tensor& self, int64_t dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    auto r = at::min(self.cpu(), dim, keepdim);
+    auto r = at::min(MusaFallbackToCPU(self, __func__), dim, keepdim);
     return std::make_tuple(
         std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
   }
@@ -4436,7 +4664,7 @@ REGISTER_IMPL_TO_DISPATCHER(MinDimFn, min_dim_dispatcher, Backend::kMthreads, Mi
 at::Tensor ArgmaxKernelMusa(
     const at::Tensor& self, ::std::optional<int64_t> dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::argmax(self.cpu(), dim, keepdim).to(self.device());
+    return at::argmax(MusaFallbackToCPU(self, __func__), dim, keepdim).to(self.device());
   }
   auto self_r = dim.has_value() ? self : self.reshape({-1});
   int64_t ndim = self_r.dim();
@@ -4473,7 +4701,7 @@ REGISTER_IMPL_TO_DISPATCHER(ArgmaxFn, argmax_dispatcher, Backend::kMthreads, Arg
 at::Tensor ArgminKernelMusa(
     const at::Tensor& self, ::std::optional<int64_t> dim, bool keepdim) {
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type())) {
-    return at::argmin(self.cpu(), dim, keepdim).to(self.device());
+    return at::argmin(MusaFallbackToCPU(self, __func__), dim, keepdim).to(self.device());
   }
   auto self_r = dim.has_value() ? self : self.reshape({-1});
   int64_t ndim = self_r.dim();
@@ -4508,3 +4736,11 @@ at::Tensor ArgminKernelMusa(
 REGISTER_IMPL_TO_DISPATCHER(ArgminFn, argmin_dispatcher, Backend::kMthreads, ArgminKernelMusa)
 
 } // namespace at::native::flagos
+
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+  m.impl("cross_entropy_loss", TORCH_FN(at::native::flagos::CrossEntropyLossKernelMusa));
+}
+
+TORCH_LIBRARY_IMPL(aten, AutogradPrivateUse1, m) {
+  m.impl("cross_entropy_loss", TORCH_FN(at::native::flagos::CrossEntropyLossKernelMusa));
+}

@@ -62,9 +62,8 @@
 // Excluded ops, left to cpu_fallback:
 //   - _batch_norm_no_update
 //   - _conj_copy.out
+//   - _linalg_eigvals
 //   - _native_batch_norm_legit.no_stats
-//   - add.Scalar
-//   - add.Tensor
 //   - add_.Scalar
 //   - add_.Tensor
 //   - addmm
@@ -86,9 +85,9 @@
 //   - histc
 //   - i0
 //   - i0.out
+//   - linalg_ldl_factor_ex
 //   - linalg_matrix_exp.out
 //   - masked_scatter_backward
-//   - mean
 //   - mean.dim
 //   - mm
 //   - mm.out
@@ -124,12 +123,46 @@
 //   - upsample_bicubic2d
 //   - view_as_real
 //   - where.self_out
+//   - zeros_like
 //
-// Total: 583 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
+// Total: 582 ops registered here, 10 further FlagGems ops already claimed by iluvatar_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
   m.impl("_adaptive_avg_pool3d_backward", WrapperPrivAdaptiveAvgPool3dBackward);
+  m.impl("_amp_foreach_non_finite_check_and_unscale_", [](at::TensorList grads, at::Tensor& found, const at::Tensor& inverse) {
+    using namespace at::native::flagos;
+    TORCH_CHECK(GetBackendForOp("_amp_foreach_non_finite_check_and_unscale_") == Backend::kFlagGems,
+                "AMP unscale requires the FlagGems route");
+    TORCH_CHECK(found.device() == inverse.device() && found.numel() == 1 && inverse.numel() == 1 &&
+                found.scalar_type() == at::kFloat && inverse.scalar_type() == at::kFloat,
+                "AMP unscale expects single-element float tensors on the same device");
+    std::vector<at::Tensor> dense;
+    for (const auto& grad : grads) {
+      TORCH_CHECK(grad.device() == found.device() && grad.layout() == at::kStrided &&
+                  (grad.scalar_type() == at::kFloat || grad.scalar_type() == at::kHalf ||
+                   grad.scalar_type() == at::kBFloat16), "unsupported AMP gradient");
+      dense.push_back(grad.contiguous());
+    }
+    CallPythonOp_Generic("flag_gems.ops._amp_foreach_non_finite_check_and_unscale_",
+                         {dense, found, inverse});
+    for (size_t i = 0; i < dense.size(); ++i) {
+      if (!dense[i].is_same(grads[i])) grads[i].copy_(dense[i]);
+    }
+  });
+  m.impl("_amp_update_scale_", [](at::Tensor& scale, at::Tensor& tracker, const at::Tensor& found,
+      double growth, double backoff, int64_t interval) -> at::Tensor& {
+    using namespace at::native::flagos;
+    TORCH_CHECK(GetBackendForOp("_amp_update_scale_") == Backend::kFlagGems,
+                "AMP scale update requires the FlagGems route");
+    TORCH_CHECK(scale.device() == tracker.device() && scale.device() == found.device() &&
+                scale.numel() == 1 && tracker.numel() == 1 && found.numel() == 1 &&
+                scale.scalar_type() == at::kFloat && tracker.scalar_type() == at::kInt &&
+                found.scalar_type() == at::kFloat, "invalid AMP scale, tracker or found_inf");
+    CallPythonOp_Generic("flag_gems.ops._amp_update_scale_",
+                         {scale, tracker, found, growth, backoff, interval});
+    return scale;
+  });
   m.impl("_batch_norm_with_update_functional", WrapperPrivBatchNormWithUpdateFunctional);
   m.impl("_cdist_forward", WrapperPrivCdistForward);
   m.impl("_cholesky_solve_helper", WrapperPrivCholeskySolveHelper);
@@ -149,7 +182,6 @@
   m.impl("_fused_rms_norm", WrapperPrivFusedRmsNorm);
   m.impl("_fused_rms_norm_backward", WrapperPrivFusedRmsNormBackward);
   m.impl("_is_all_true", WrapperPrivIsAllTrue);
-  m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_log_softmax", WrapperPrivLogSoftmax);
   m.impl("_log_softmax_backward_data", WrapperPrivLogSoftmaxBackwardData);
   m.impl("_masked_scale", WrapperPrivMaskedScale);
@@ -171,7 +203,6 @@
   m.impl("_thnn_fused_lstm_cell", WrapperPrivThnnFusedLstmCell);
   m.impl("_thnn_fused_lstm_cell_backward_impl", WrapperPrivThnnFusedLstmCellBackwardImpl);
   m.impl("_unique2", WrapperPrivUnique2);
-  m.impl("_unsafe_view", WrapperPrivUnsafeView);
   m.impl("_upsample_bicubic2d_aa_backward", WrapperPrivUpsampleBicubic2dAaBackward);
   m.impl("_upsample_bilinear2d_aa_backward", WrapperPrivUpsampleBilinear2dAaBackward);
   m.impl("_upsample_nearest_exact1d_backward", WrapperPrivUpsampleNearestExact1dBackward);
@@ -189,6 +220,8 @@
   m.impl("adaptive_max_pool2d", WrapperAdaptiveMaxPool2d);
   m.impl("adaptive_max_pool2d_backward", WrapperAdaptiveMaxPool2dBackward);
   m.impl("adaptive_max_pool3d", WrapperAdaptiveMaxPool3d);
+  m.impl("add.Tensor", WrapperAddTensor);
+  m.impl("add.out", WrapperAddOut);
   m.impl("addbmm", WrapperAddbmm);
   m.impl("addbmm_", WrapperAddbmmInplace);
   m.impl("addcdiv", WrapperAddcdiv);
@@ -201,14 +234,13 @@
   m.impl("addr", WrapperAddr);
   m.impl("addr_", WrapperAddrInplace);
   m.impl("affine_grid_generator", WrapperAffineGridGenerator);
-  m.impl("alias", WrapperAlias);
-  m.impl("alias_copy.out", WrapperAliasCopyOut);
   m.impl("all", WrapperAll);
   m.impl("all.dim", WrapperAllDim);
   m.impl("all.dims", WrapperAllDims);
   m.impl("amax", WrapperAmax);
   m.impl("amin", WrapperAmin);
   m.impl("aminmax", WrapperAminmax);
+  m.impl("aminmax.out", WrapperAminmaxOut);
   m.impl("angle", WrapperAngle);
   m.impl("any", WrapperAny);
   m.impl("any.dim", WrapperAnyDim);
@@ -320,6 +352,7 @@
   m.impl("elu_", WrapperEluInplace);
   m.impl("elu_backward", WrapperEluBackward);
   m.impl("embedding", WrapperEmbedding);
+  m.impl("embedding_dense_backward", WrapperEmbeddingDenseBackward);
   m.impl("embedding_renorm_", WrapperEmbeddingRenormInplace);
   m.impl("empty_permuted", WrapperEmptyPermuted);
   m.impl("eq.Scalar", WrapperEqScalar);
@@ -440,13 +473,10 @@
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
   m.impl("lgamma", WrapperLgamma);
   m.impl("lgamma_", WrapperLgammaInplace);
-  m.impl("lift", WrapperLift);
-  m.impl("lift.out", WrapperLiftOut);
   m.impl("linalg_cross", WrapperLinalgCross);
   m.impl("linalg_cross.out", WrapperLinalgCrossOut);
   m.impl("linalg_eig", WrapperLinalgEig);
   m.impl("linalg_householder_product", WrapperLinalgHouseholderProduct);
-  m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
   m.impl("linalg_lstsq", WrapperLinalgLstsq);
   m.impl("linalg_lu", WrapperLinalgLu);
   m.impl("linalg_lu.out", WrapperLinalgLuOut);
@@ -510,6 +540,8 @@
   m.impl("max_pool3d_with_indices", WrapperMaxPool3dWithIndices);
   m.impl("max_pool3d_with_indices_backward", WrapperMaxPool3dWithIndicesBackward);
   m.impl("max_unpool2d", WrapperMaxUnpool2d);
+  m.impl("mean", WrapperMean);
+  m.impl("mean.out", WrapperMeanOut);
   m.impl("median", WrapperMedian);
   m.impl("median.dim", WrapperMedianDim);
   m.impl("min", WrapperMin);
@@ -520,6 +552,8 @@
   m.impl("mish_", WrapperMishInplace);
   m.impl("mode", WrapperMode);
   m.impl("mse_loss", WrapperMseLoss);
+  m.impl("mul.Tensor", WrapperMulTensor);
+  m.impl("mul.out", WrapperMulOut);
   m.impl("multinomial", WrapperMultinomial);
   m.impl("mv", WrapperMv);
   m.impl("nan_to_num", WrapperNanToNum);
@@ -638,7 +672,6 @@
   m.impl("sinc_", WrapperSincInplace);
   m.impl("sinh", WrapperSinh);
   m.impl("sinh_", WrapperSinhInplace);
-  m.impl("slice.Tensor", WrapperSliceTensor);
   m.impl("soft_margin_loss_backward", WrapperSoftMarginLossBackward);
   m.impl("softplus", WrapperSoftplus);
   m.impl("softplus_backward", WrapperSoftplusBackward);
@@ -682,7 +715,6 @@
   m.impl("threshold_backward", WrapperThresholdBackward);
   m.impl("topk", WrapperTopk);
   m.impl("trace", WrapperTrace);
-  m.impl("transpose.int", WrapperTransposeInt);
   m.impl("tril", WrapperTril);
   m.impl("tril.out", WrapperTrilOut);
   m.impl("tril_", WrapperTrilInplace);
@@ -697,7 +729,6 @@
   m.impl("var.correction", WrapperVarCorrection);
   m.impl("var_mean.correction", WrapperVarMeanCorrection);
   m.impl("vdot", WrapperVdot);
-  m.impl("view_as_complex", WrapperViewAsComplex);
   m.impl("where.self", WrapperWhereSelf);
   m.impl("xlogy.OutScalar_Other", WrapperXlogyOutscalarOther);
   m.impl("xlogy.OutScalar_Self", WrapperXlogyOutscalarSelf);
@@ -709,4 +740,3 @@
   m.impl("xlogy_.Tensor", WrapperXlogyInplaceTensor);
   m.impl("zero_", WrapperZeroInplace);
   m.impl("zeros", WrapperZeros);
-  m.impl("zeros_like", WrapperZerosLike);

@@ -55,6 +55,7 @@ EXPECTED_TRACER = {
     "cuda": "cupti_device_tracer",
     "ppu": "cupti_device_tracer",
     "metax": "cupti_device_tracer",
+    "biren": "unavailable_device_tracer",
     "kunlunxin": "unavailable_device_tracer",
     "iluvatar": "cupti_device_tracer",
     "dcu": "roctracer_device_tracer",
@@ -64,6 +65,11 @@ EXPECTED_TRACER = {
     "tsingmicro": "tsingmicro_device_tracer",
     "bpu": "unavailable_device_tracer",
     "mps": "unavailable_device_tracer",
+    # Cambricon has no profiler tracer yet: no cnrt activity API is wrapped, and
+    # FLAGOS_DISABLE_CUDA_ASSETS keeps the CUPTI path from being built. Same
+    # state kunlunxin/tsingmicro/bpu/mps are in, and the ladder's else() arm
+    # already selects the unavailable tracer for it.
+    "cambricon": "unavailable_device_tracer",
 }
 
 

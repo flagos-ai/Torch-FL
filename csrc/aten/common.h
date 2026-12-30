@@ -6,118 +6,26 @@
 
 #pragma once
 
+#include "route.h"
+
 #include <ATen/ATen.h>
 #include <ATen/native/CPUFallback.h>
 
 #include <flagos.h>
 
-#include <string>
+#include <cstdint>
+#include <optional>
+#include <tuple>
+#include <vector>
 
 namespace at::native::flagos {
-
-// Backend selector for unified op wrappers.
-// Determines which physical backend impl() dispatches to.
-// kUncached is a sentinel used by Dispatcher's per-op backend cache; it is
-// never stored in the BackendTable and never returned by GetBackendForOp.
-// Keep it last so the real backends stay contiguous.
-enum class Backend {
-  // The CUDA-ABI boxing kernel: re-dispatch PrivateUse1 to CUDA into a vendor's
-  // own libtorch (DeviceBoxingGuard) instead of launching a kernel of our own.
-  // Named for what it does, not for the runtime it borrows -- MetaX, Hygon DCU
-  // and the T-Head PPU all route through this one slot. Conf key: boxing
-  // ("cuda" is the legacy spelling, still parsed).
-  kBoxing,
-  kFlagGemsCpp,    // FlagGems C++ runtime (liboperators.so, conf key: flaggems_cpp)
-  kFlagGems,       // FlagGems Python/Triton path (conf key: flaggems)
-  // One value per vendor, spelled the way its conf key is (see AGENTS.md,
-  // "Platform names"). These three used to be named after the SDK rather than
-  // the vendor.
-  kAscend,
-  kMthreads,       // conf key: mthreads
-  kMetax,
-  kTsingMicro,
-  kEnflame,        // conf key: enflame
-  kKunlunxin,
-  kIluvatar,
-  kTileOps,
-  kApple,          // Apple Metal / MPSGraph (conf key: apple)
-  // D-Robotics RDK BPU. The kernels submit compiled operator artifacts from
-  // the operator library named by FLAGOS_BPU_OPLIB; without it every kernel
-  // takes the CPU round-trip. Conf key: drobotics.
-  kDrobotics,
-  // No accelerated implementation on this platform. The op is deliberately not
-  // registered on PrivateUse1, so it reaches the boxed cpu_fallback instead of
-  // arriving here with an empty kernel slot. Recorded explicitly (rather than
-  // by omission) so a vendor conf states coverage for every op and support can
-  // be counted from the file.
-  kNone,
-  kUncached
-};
-
-// Returns the backend for a given op name, loaded once from config file at startup.
-// Config file path, in order of precedence:
-//   1. SetBackendConfigPath(), called by torch_fl._select_backend_config()
-//   2. $FLAGOS_BACKEND_CONFIG
-//   3. torch_fl/configs/backends_nvidia.conf, located from this library's own path
-// Format: "op_name = backend"
-//   backend: "flaggems_cpp" -- FlagGems C++ path (liboperators.so)
-//            "flaggems"     -- FlagGems Python (Triton) path
-//            "tileops"      -- TileOps Triton shims
-//            "<vendor>"     -- vendor-native kernel (cuda | ascend | musa |
-//                              metax | gcu | tsingmicro | kunlunxin | iluvatar)
-//            "none"         -- no accelerated impl; reaches cpu_fallback
-// Default when op is not listed: kFlagGems.
-Backend GetBackendForOp(const std::string& op_name);
-
-// True when the conf names `op_name` at all, i.e. whether the value above is
-// the file's routing decision or the unlisted default. Most callers do not need
-// this: for a generated leaf kernel the two are equivalent, because the
-// default and the absence of an override lead to the same kernel. It matters
-// for an op whose FlagGems support is per-platform and opt-in by measurement --
-// a conf that predates that route, or a third party's, has not asked for it, so
-// "unlisted" has to keep the pre-existing path instead of silently acquiring a
-// new one. A caller that reads false must therefore do what the op did before
-// the FlagGems route existed, not pick a default of its own; see
-// csrc/aten/sdp_choice_stub.cc.
-bool HasBackendForOp(const std::string& op_name);
-
-// Record the conf path Python resolved at import time. Must be called before
-// the first op dispatch, which is when the table is built. It is not written to
-// os.environ: the wheel's own selection has to stay distinguishable from a
-// user's FLAGOS_BACKEND_CONFIG, and an environment write makes them identical
-// for the rest of the process.
-//
-// FLAGOS_EXPORT because of who calls it: the binding is
-// torch_fl._C._set_backend_config_path, and torch_fl/csrc/module.cc is linked
-// into libtorch_bindings.so, not into libtorch_fl.so. CMakeLists.txt sets
-// CMAKE_CXX_VISIBILITY_PRESET hidden, so an unannotated definition here is
-// local to libtorch_fl.so and the import fails with an undefined symbol rather
-// than a link error -- shared-library linking leaves undefined symbols alone.
-FLAGOS_EXPORT void SetBackendConfigPath(const std::string& path);
-
-// The value of FLAGOS_FORCE_BACKEND -- "flaggems", "vendor" or "tileops" -- or an
-// empty string when it is unset (or was unparseable, which warns and reads as
-// unset). Resolved once per process, so Dispatcher can consult it on the
-// dispatch-miss path without re-reading the environment per op.
-const std::string& ForcedBackendMode();
-
-// True when FLAGOS_LOG -- a comma-separated list -- names `item`, one of
-// "dispatch", "fallback" or "op_cache". Three separate booleans used to gate
-// these, and none could be discovered by reading the environment: you had to
-// know the name first. One list puts the whole menu in one place, in the
-// variable's own value.
-//
-// An item that names nothing is reported once per process, because a typo would
-// otherwise turn a diagnostic off silently -- which is exactly what those
-// booleans did not do.
-bool LogEnabled(const char* item);
 
 // Dtypes this build's FlagGems (Triton) route cannot serve, whatever op is
 // asking. Consulted by Dispatcher so a `flaggems` route falls back to the
 // vendor kernel for those dtypes instead of failing inside the compiler.
 //
-// A vendor conf is a per-op routing table, so it cannot express "FlagGems,
-// except for dtype X" -- and on Ascend that exception is real and broad.
+// These platform capability guards predate configurable dtype clauses and
+// remain unchanged for existing vendors. On Ascend the gap is real and broad.
 // BiShengHIR rejects the float64 instantiation of nearly every kernel
 // FlagGems' pointwise codegen produces: on Ascend910 with CANN 9.0.0 and
 // FlagTree 0.6.2a1+ascend3.5, add/sub/div/neg/abs/exp/log/sqrt/reciprocal/
@@ -272,6 +180,51 @@ at::Tensor PadMatmulContractDim(const at::Tensor& operand, bool is_rhs,
 // with the same small K. See TritonMinDotContractExtent above.
 bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
+// ATen's logical AND identity for reductions of a dense empty tensor.
+at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
+                    bool keepdim);
+// Device composition for the ATen fused LSTM cell workspace contract.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias);
+
+bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
+                    int64_t rank, at::Tensor& result);
+
+// Preserve FP32 saved statistics for empty low-precision inputs with FP32
+// affine parameters. An undefined output leaves the regular provider path.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias);
+#if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias = nullptr, const at::Scalar& beta = 0,
+                       const at::Scalar& alpha = 1);
+at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
+                          at::Tensor* out);
+#endif
+
+// Native MetaX FP32 outer products honor the caller's TF32 policy using the
+// published pointwise kernels. Other builds/contracts retain their bmm path.
+bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
+                                  at::Tensor& result);
+
+// Scalar pointwise operators retain the dense stride order of the input.
+at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result);
+
+// FlagGems 5.4.0's abs kernel cannot load complex pointers.
+at::Tensor FlagGemsComplexAbs(const at::Tensor& input);
+
+// Shared by ATen fallback and explicit numerical host escapes.
+void SetStrictHostRoutes(bool enabled);
+bool CpuFallbackAllowed();
+
 // Whether this platform's FlagGems matmul must not be handed `dtype`, with the
 // host round-trip as the only alternative.
 //
@@ -301,10 +254,24 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 //   AssertionError("Loop-carried variable acc has initial type
 //   <['16', '16'], fp32> but is re-assigned to <['16', '16'], fp64> in loop!")
 //
-// On the development host the same call does not raise -- one autotune config
-// reports `PassManager::run failed`, the tuner silently picks another, and the
-// product comes back wrong by rel 0.97 to 1.77. A wrong answer with no
-// exception is the worse of the two outcomes, so this is not a CI workaround.
+// On the development host the same call does not raise at all, and the answer
+// it returns is wrong: measured rel 0.97 to 1.77 against a CPU reference. A
+// wrong answer with no exception is the worse of the two outcomes, so this is
+// not a CI workaround.
+//
+// The cause is not the accumulator, which is what the compile assertion above
+// made it look like and what this comment first claimed. Reduced to pure
+// triton -- no torch_fl, no FlagGems -- an fp64 `tl.dot` computes the product
+// correctly and then places it in the wrong rows: `A @ I` returns the rows of
+// `A` bit-exactly, permuted by `p(i) = (i % 4) * 4 + (i // 4)` within each
+// 16-row block. `sorted(p) == range(n)`, so it is a permutation rather than
+// arithmetic error, and fp32 on the identical kernel is correct. Filed upstream
+// as flagos-ai/FlagTree#1489.
+//
+// That distinction decides when this escape can be deleted: it comes out when
+// FlagTree#1489 is fixed, not when an autotune heuristic changes. It also says
+// why a smoke test will not catch the bug -- `ones @ ones` is uniform, so the
+// permutation is invisible and the case passes.
 //
 // Answers false everywhere else, so a platform without the gap pays one enum
 // compare. This is the same remedy Ascend applies for a dtype aclnn will not
@@ -320,6 +287,13 @@ bool FlagGemsMatmulNeedsHost(at::ScalarType dtype);
 // requested width, which is what the dtype asked for and what the device route
 // fails to deliver. Same shape as ascend::MoveCpuResultToDevice.
 at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs);
+
+// Empty FlagGems reductions are determined by the ATen output metadata.
+at::Tensor EmptyMean(const at::Tensor& input, at::IntArrayRef shape,
+                     std::optional<at::ScalarType> dtype);
+std::tuple<at::Tensor, at::Tensor> EmptyVarMean(
+    const at::Tensor& input, at::OptionalIntArrayRef dim,
+    const std::optional<at::Scalar>& correction, bool keepdim);
 
 // Memory guard to ensure proper synchronization when accessing device memory
 class MemoryGuard {

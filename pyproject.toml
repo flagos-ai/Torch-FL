@@ -54,7 +54,7 @@ classifiers = [
 # only make upgrades harder. Versions match the validated 2.10 env.
 #
 # Declared dynamic so setup.py can drop flag_gems/triton on platforms built in
-# pure-boxing mode (FLAGOS_ACCELERATOR=dcu), where PyPI's NVIDIA-targeted triton wheel
+# Hygon (FLAGOS_ACCELERATOR=dcu), where PyPI's NVIDIA-targeted triton wheel
 # is the wrong artifact — DTK ships its own. See _install_requires() in setup.py.
 dynamic = ["version", "dependencies", "requires-python"]
 
@@ -75,13 +75,16 @@ dev = [
     # `ruff` behaves identically to the gate.
     "ruff==0.15.12",
 ]
-# There was a `flagcx` extra here, declaring a bare `flagcx` for the
-# heterogeneous unified-comm inner backend. It is gone because the package is
-# now a pinned requirement on every platform that has a build for it (CUDA,
-# DCU, GCU, MetaX, MUSA -- see _flagos_sibling_requires in setup.py), and the
-# extra could not have worked where it was not: `flagcx` is not on PyPI, and the
-# build is per-vendor (`0.14.0rc2.post2+dtk2604`). The four platforms without a
-# pin have no FlagCX build at all and fall back to the NCCL-shaped route.
+# CUDA communication is separate from the base functional installation. This
+# extra is for CUDA wheels only and requires a matching toolkit/driver and the
+# NVIDIA FlagOS package index. test_ci_version_pins.py keeps this declaration
+# aligned with FLAGCX_VERSION_cuda; other vendors retain their existing pins.
+cuda-comm = ["flagcx==0.15.0rc1+cuda13.3"]
+
+[tool.setuptools]
+# Install the preflight as a standalone script so running it can inspect a
+# wheel without executing the package's device registration.
+script-files = ["scripts/tools/torch-fl-preflight"]
 
 [tool.setuptools.packages.find]
 where = ["."]

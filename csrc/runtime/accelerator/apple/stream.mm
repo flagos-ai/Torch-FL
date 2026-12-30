@@ -30,8 +30,10 @@
 //     EventRecord/StreamWaitEvent, so null must resolve to the process default
 //     queue rather than be rejected.
 
+#include "mps.h"
 #include "mps_runtime.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 
@@ -79,6 +81,26 @@ Error_t StreamCreateWithPriority(
 
 Error_t StreamCreate(Stream_t* stream) {
   return StreamCreateWithPriority(stream, 0, 0);
+}
+
+extern "C" Error_t FlagosMPSStreamFromPool(Stream_t* stream) {
+  if (!stream) {
+    return ErrorUnknown;
+  }
+  static std::mutex mutex;
+  static std::array<Stream_t, 32> streams{};
+  static size_t next = 0;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& slot = streams[next];
+  if (slot == nullptr) {
+    const auto status = ::StreamCreate(&slot);
+    if (status != Success) {
+      return status;
+    }
+  }
+  *stream = slot;
+  next = (next + 1) % streams.size();
+  return Success;
 }
 
 Error_t StreamGetPriority(Stream_t /*stream*/, int* priority) {
@@ -144,7 +166,11 @@ Error_t StreamDestroy(Stream_t stream) {
 
 Error_t StreamQuery(Stream_t stream) {
   torch_fl_mps::StreamState* state = torch_fl_mps::AsStream(stream);
-  if (state == nullptr || state->last_committed == nil) {
+  if (state == nullptr) {
+    return Success;
+  }
+  std::lock_guard<std::mutex> lock(state->commit_mutex);
+  if (state->last_committed == nil) {
     return Success;
   }
   const MTLCommandBufferStatus status = state->last_committed.status;
@@ -163,8 +189,11 @@ Error_t StreamWaitEvent(Stream_t stream, Event_t event, unsigned int flags) {
   (void)flags;
   auto* state = torch_fl_mps::AsStream(stream);
   auto* event_state = torch_fl_mps::AsEvent(event);
-  if (state == nullptr || state->queue == nil || event_state == nullptr ||
-      event_state->shared == nil || !event_state->recorded) {
+  if (state == nullptr || state->queue == nil || event_state == nullptr) {
+    return Success;
+  }
+  std::lock_guard<std::mutex> lock(event_state->record_mutex);
+  if (event_state->shared == nil || !event_state->recorded) {
     // No event recorded yet, so there is nothing to order behind.
     return Success;
   }
@@ -219,12 +248,55 @@ Error_t EventDestroy(Event_t event) {
   return Success;
 }
 
+Error_t FlagosMPSAllocatorEventCreate(Event_t* event) {
+  if (!event) {
+    return ErrorUnknown;
+  }
+  *event = reinterpret_cast<Event_t>(new torch_fl_mps::EventState());
+  return Success;
+}
+
+Error_t FlagosMPSAllocatorEventRecord(Event_t event, Stream_t stream) {
+  auto* state = torch_fl_mps::AsEvent(event);
+  if (!state) {
+    return ErrorUnknown;
+  }
+  auto* stream_state = torch_fl_mps::AsStream(stream);
+  id<MTLCommandBuffer> submitted = nil;
+  if (stream_state) {
+    std::lock_guard<std::mutex> lock(stream_state->commit_mutex);
+    submitted = [stream_state->last_committed retain];
+  }
+  [state->stamp release];
+  state->stamp = submitted;
+  state->recorded = true;
+  return Success;
+}
+
+Error_t FlagosMPSAllocatorEventQuery(Event_t event) {
+  const auto* state = torch_fl_mps::AsEvent(event);
+  if (!state) {
+    return ErrorUnknown;
+  }
+  if (!state->recorded) {
+    return ErrorNotReady;
+  }
+  if (state->stamp == nil) {
+    return Success;
+  }
+  const auto status = state->stamp.status;
+  return status == MTLCommandBufferStatusCompleted || status == MTLCommandBufferStatusError
+      ? Success
+      : ErrorNotReady;
+}
+
 Error_t EventRecord(Event_t event, Stream_t stream) {
   auto* state = torch_fl_mps::AsEvent(event);
   if (state == nullptr) {
     return ErrorUnknown;
   }
   auto* stream_state = torch_fl_mps::AsStream(stream);
+  std::lock_guard<std::mutex> lock(state->record_mutex);
   if (stream_state == nullptr || stream_state->queue == nil) {
     // No queue to encode into (no device): a host-side record is still a valid
     // answer, and EventElapsedTime falls back to the host clock for it.
@@ -237,13 +309,29 @@ Error_t EventRecord(Event_t event, Stream_t stream) {
   if (buffer == nil) {
     return ErrorUnknown;
   }
-  const uint64_t value = ++stream_state->signal_counter;
+  // A Metal event can only advance. A queue-local counter can reuse an
+  // already reached value on another queue. Even an event-global counter
+  // lets a faster new queue release waits encoded for the old record.
+  // Keep one timeline only while signals execute in the same queue order.
+  const bool replace = state->value == UINT64_MAX ||
+      (state->stamp != nil && state->stamp.commandQueue != stream_state->queue);
+  id<MTLSharedEvent> shared =
+      replace ? [stream_state->queue.device newSharedEvent] : state->shared;
+  if (shared == nil) {
+    return ErrorUnknown;
+  }
+  const uint64_t value = replace ? 1 : state->value + 1;
   // Retain before committing: Commit() also retains, but the local reference
   // keeps the buffer alive across the two stores below.
   [buffer retain];
-  [buffer encodeSignalEvent:state->shared value:value];
+  [buffer encodeSignalEvent:shared value:value];
   torch_fl_mps::Commit(stream_state, buffer);
 
+  if (replace) {
+    // Previously encoded waits retain their own event through commandBuffer.
+    [state->shared release];
+    state->shared = shared;
+  }
   id<MTLCommandBuffer> previous = state->stamp;
   state->stamp = buffer;
   if (previous != nil) {
@@ -260,15 +348,23 @@ Error_t EventSynchronize(Event_t event) {
   if (state == nullptr) {
     return ErrorUnknown;
   }
-  if (!state->recorded || state->shared == nil) {
-    return Success;
+  // Pin this record, but allow another thread to re-record while we wait.
+  id<MTLSharedEvent> shared;
+  uint64_t value;
+  {
+    std::lock_guard<std::mutex> lock(state->record_mutex);
+    if (!state->recorded || state->shared == nil) {
+      return Success;
+    }
+    shared = [state->shared retain];
+    value = state->value;
   }
-  while ([state->shared signaledValue] < state->value) {
-    if ([state->shared waitUntilSignaledValue:state->value
-                                   timeoutMS:1000]) {
+  while ([shared signaledValue] < value) {
+    if ([shared waitUntilSignaledValue:value timeoutMS:1000]) {
       break;
     }
   }
+  [shared release];
   return Success;
 }
 
@@ -277,6 +373,7 @@ Error_t EventQuery(Event_t event) {
   if (state == nullptr) {
     return ErrorUnknown;
   }
+  std::lock_guard<std::mutex> lock(state->record_mutex);
   if (!state->recorded || state->shared == nil) {
     return ErrorNotReady;
   }
@@ -288,6 +385,13 @@ Error_t EventElapsedTime(float* ms, Event_t start, Event_t end) {
   auto* b = torch_fl_mps::AsEvent(end);
   if (!ms || a == nullptr || b == nullptr) {
     return ErrorUnknown;
+  }
+  std::unique_lock<std::mutex> first(a->record_mutex, std::defer_lock);
+  std::unique_lock<std::mutex> second(b->record_mutex, std::defer_lock);
+  if (a == b) {
+    first.lock();
+  } else {
+    std::lock(first, second);
   }
   if (!a->recorded || !b->recorded) {
     return ErrorNotReady;

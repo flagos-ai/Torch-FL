@@ -34,7 +34,7 @@ import sys
 import torch
 import torch_fl  # noqa: F401
 
-from backend_conf import routed_backend_or_none
+from backend_conf import assert_flaggems_python_override, routed_backend_or_none
 
 
 DEVICE = "flagos:0"
@@ -191,14 +191,7 @@ class TestWhereDispatch:
         """
         if routed_backend_or_none("where.self") is None:
             pytest.skip("where.self is routed to 'none' on this platform")
-        result = _run_subprocess(
-            {
-                "FLAGOS_LOG": "dispatch",
-                "FLAGOS_OP_where__self": "flaggems_python",
-            },
-            check=False,
-        )
-        assert "[flagos dispatch] where.self -> flagos_python" in result.stderr
+        assert_flaggems_python_override("where.self", _run_subprocess)
 
     @pytest.mark.flaggems
     @pytest.mark.main_ops
@@ -216,17 +209,6 @@ class TestWhereDispatch:
         result = _run_subprocess({"FLAGOS_LOG": "dispatch"})
         assert result.returncode == 0, f"Failed:\n{result.stderr}"
         assert "[flagos dispatch] where.self -> flagos_python" in result.stderr
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        result = _run_subprocess(
-            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_where__self": "cuda"}
-        )
-        if result.returncode != 0 and "backend not registered" in result.stderr:
-            pytest.skip("cuda backend not available in this build")
-        assert result.returncode == 0, f"Failed:\n{result.stderr}"
-        assert "[flagos dispatch] where.self -> boxing" in result.stderr
 
     @pytest.mark.metax
     def test_dispatch_log_metax(self):

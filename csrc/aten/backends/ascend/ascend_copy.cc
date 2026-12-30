@@ -4,12 +4,80 @@
 
 #include <ATen/core/Tensor.h>
 #include <algorithm>
+#include <dlfcn.h>
 #include <vector>
 #include <ATen/ATen.h>
 #include <ATen/ops/view_as_real_native.h>
 #include "op_api_common.h"
+#include "runtime/allocator/acl_graph_allocations.h"
 
 namespace at::native::flagos::ascend {
+namespace {
+
+template <typename Enqueue>
+bool TryAsyncDeviceCopy(const at::Tensor& dst, const at::Tensor& src,
+                        Enqueue enqueue) {
+  if (dst.device() != src.device() || src.is_alias_of(dst) ||
+      !c10::flagos::CachingDeviceAllocator::is_enabled()) {
+    return false;
+  }
+  auto* allocator = c10::flagos::GetCachingAllocator();
+  const auto& src_storage = src.storage().data_ptr();
+  const auto& dst_storage = dst.storage().data_ptr();
+  if (src_storage.get_deleter() != allocator->raw_deleter() ||
+      dst_storage.get_deleter() != allocator->raw_deleter()) {
+    return false;
+  }
+  OpDeviceGuard device_guard(DeviceOf(src));
+  auto stream = ::GetCurrentStreamForDevice(src.device().index());
+  if (!stream || !enqueue(stream)) {
+    return false;
+  }
+  try {
+    allocator->record_stream(src_storage, stream);
+    allocator->record_stream(dst_storage, stream);
+  } catch (...) {
+    // The transfer is already in flight. Keep both storages live on error.
+    ::StreamSynchronize(stream);
+    throw;
+  }
+  return true;
+}
+
+bool TryAsyncPitchedCopy(const at::Tensor& dst, const at::Tensor& src) {
+  if (dst.dim() != 2 || dst.size(0) < 2 || dst.sizes() != src.sizes() ||
+      dst.scalar_type() != src.scalar_type() ||
+      dst.stride(1) != 1 || src.stride(1) != 1 ||
+      dst.stride(0) < dst.size(1) || src.stride(0) < src.size(1) ||
+      dst.is_conj() || src.is_conj() || dst.is_neg() || src.is_neg() ||
+      c10::flagos::AscendGraphAllocations::capturing()) {
+    return false;
+  }
+  const auto element_bytes = dst.element_size();
+  const auto width = static_cast<size_t>(dst.size(1)) * element_bytes;
+  // Older CANN runtimes can use the existing strided ACLNN copy.
+  static const auto copy = reinterpret_cast<decltype(&aclrtMemcpy2dAsync)>(
+      dlsym(RTLD_DEFAULT, "aclrtMemcpy2dAsync"));
+  if (copy == nullptr) {
+    return false;
+  }
+  return TryAsyncDeviceCopy(dst, src, [&](auto stream) {
+    return copy(dst.data_ptr(), dst.stride(0) * element_bytes,
+                src.const_data_ptr(), src.stride(0) * element_bytes,
+                width, dst.size(0), ACL_MEMCPY_DEVICE_TO_DEVICE,
+                reinterpret_cast<aclrtStream>(stream)) == ACL_SUCCESS;
+  });
+}
+
+}  // namespace
+
+bool TryAsyncContiguousCopy(const at::Tensor& dst, const at::Tensor& src,
+                            size_t nbytes) {
+  return TryAsyncDeviceCopy(dst, src, [&](auto stream) {
+    return ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
+                         MemcpyDeviceToDevice, stream) == Success;
+  });
+}
 
 bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
   if (!dst.defined() || !src.defined()) {
@@ -32,6 +100,9 @@ bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
     return StridedCopy(at::native::view_as_real(dst),
                        at::native::view_as_real(src));
   }
+  if (TryAsyncPitchedCopy(dst, src)) {
+    return true;
+  }
 
   // Issue #326: `contiguous()` / `copy_` reach this from platform-shared code
   // that carries no device, so the ambient current device is whatever ran last.
@@ -44,6 +115,19 @@ bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
   // `test_contiguous_matches_same_device_result` pins. The guard is kept for
   // the stream (and any future workspace), the two ambient reads left here.
   OpDeviceGuard device_guard_(DeviceOf(dst));
+
+#if defined(FLAGOS_NATIVE_HOSTS)
+  // ACLNN can cast a base-format FP32/BF16 view directly into the
+  // destination layout. No intermediate contiguous allocation is needed.
+  if (src.device() == dst.device() && src.dim() <= 8 && src.sizes() == dst.sizes() &&
+      !src.is_alias_of(dst) &&
+      ((src.scalar_type() == at::kBFloat16 && dst.scalar_type() == at::kFloat) ||
+       (src.scalar_type() == at::kFloat && dst.scalar_type() == at::kBFloat16))) {
+    AclTensorWrapper target(dst), input(src);
+    EXEC_ASCEND_CMD(aclnnInplaceCopy, const_cast<aclTensor*>(target.get()), input.get());
+    return true;
+  }
+#endif
 
   // aclnnInplaceCopy(selfRef, src): writes src into selfRef, honoring the
   // strides/offset recorded on each aclTensor. AclTensorWrapper preserves the
@@ -143,13 +227,13 @@ at::Tensor DtypeCast(const at::Tensor& src, at::ScalarType dtype) {
   hsh.tensor(src_c);
   hsh.tensor(out);
   hsh.val(static_cast<int32_t>(acl_dtype));
-  ExecAscendCached(
+  ExecAscendCached<true>(
       "aclnnCast", "aclnnCastGetWorkspaceSize",
       opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&src_c}, {&out},
-      [&](GwsFunc gws,
-          std::vector<AclTensorWrapper>& in,
-          std::vector<AclTensorWrapper>& out_t,
+      [acl_dtype](GwsFunc gws,
+          AclTensorArgs& in,
+          AclTensorArgs& out_t,
           uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, acl_dtype, out_t[0].acl_tensor, pws, pex);
       });

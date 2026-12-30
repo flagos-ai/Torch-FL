@@ -8,6 +8,7 @@
 #if defined(USE_KUNLUNXIN) && defined(FLAGOS_KUNLUNXIN_KERNEL)
 
 #include <ATen/ATen.h>
+#include <xpu/refactor/xpukernel_math.h>
 
 #include "kunlunxin_common.h"
 
@@ -15,14 +16,8 @@ namespace at::native::flagos::kunlunxin {
 
 namespace {
 
-// Which dtypes these two primitives hand to the vendor. The XPU op library's
-// copy and cast wrappers are exercised on the dtype pairs this backend's
-// operators need -- the float types, and the sub-int64 integer types a mask or
-// an index tensor passes through. int64, double and complex are declined: they
-// have not been measured through this path on this hardware, and declining is
-// free, because both callers keep their host round-trip as the fallback. An
-// unmapped pair therefore costs a memcpy pair rather than risking a wrong
-// answer.
+// Dtypes supported by both XPU copy and cast. StridedCopy also accepts int64
+// index tensors through the vendor's contiguous entry point.
 bool KunlunxinCopyDtype(at::ScalarType type) {
   switch (type) {
     case at::kFloat:
@@ -60,6 +55,28 @@ class KunlunxinCopyCall {
   KunlunxinDeviceGuard guard_;
 };
 
+// A chunk of an attention output has contiguous rows separated by gaps.
+// Verify that each outer step skips the entire inner span and that the
+// touched elements fit in the SDK's 32-bit index range.
+bool CanUpdateView(const at::Tensor& dst, const at::Tensor& src) {
+  if (src.scalar_type() != at::kFloat || !src.is_contiguous() ||
+      dst.dim() < 2 || dst.dim() > 4 || dst.stride(-1) != 1 ||
+      dst.is_alias_of(src) || dst.is_neg() || src.is_neg()) {
+    return false;
+  }
+  int64_t span = 1;
+  for (int64_t i = dst.dim() - 1; i >= 0; --i) {
+    const auto stride = dst.stride(i);
+    const auto steps = dst.size(i) - 1;
+    if (stride <= 0 || stride > INT32_MAX ||
+        (steps && (stride < span || steps > (INT32_MAX - span) / stride))) {
+      return false;
+    }
+    span += steps * stride;
+  }
+  return true;
+}
+
 } // namespace
 
 bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
@@ -75,25 +92,11 @@ bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
   if (dst.scalar_type() != src.scalar_type()) {
     return false;
   }
-  if (!KunlunxinCopyDtype(dst.scalar_type())) {
+  if (!KunlunxinCopyDtype(dst.scalar_type()) && dst.scalar_type() != at::kLong) {
     return false;
   }
   if (dst.numel() == 0) {
     return true;
-  }
-
-  // The vendor entry point is `contiguous`: it materialises the *source*
-  // through its own strides, but it writes the *destination* densely from
-  // `dst.data_ptr()` -- the destination descriptor's strides are ignored.
-  // Handing it a strided destination lands the source in the wrong elements
-  // (measured: `padded[:, 2:10].copy_(input)` wrote the source rows dense from
-  // the view's storage offset, so only the first rows of the padded output
-  // came out right and the rest kept the fill). A strided destination takes
-  // the caller's host round-trip instead. This also subsumes the aliasing
-  // guard a stride-0 dim would need: extent > 1 with stride 0 is never
-  // contiguous.
-  if (!dst.is_contiguous()) {
-    return false;
   }
 
   // Not a general broadcast copy, so a source broadcasting against a
@@ -103,6 +106,20 @@ bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
   // vector on both sides.
   if (dst.sizes() != src.sizes()) {
     return false;
+  }
+
+  // XDNN contiguous honors only the source strides. For a strided destination
+  // write through its view instead. The data pointer already includes the
+  // storage offset, so the SDK receives a zero relative offset.
+  if (!dst.is_contiguous()) {
+    if (!CanUpdateView(dst, src)) {
+      return false;
+    }
+    KunlunxinCopyCall call(dst);
+    return call.finish(xpytorch::xpu::api::as_strided_view_update(
+        GetKunlunxinContext(dst), src.const_data_ptr<float>(),
+        dst.mutable_data_ptr<float>(), dst.sizes().vec(), dst.strides().vec(),
+        0)) == 0;
   }
 
   KunlunxinCopyCall call(dst);
@@ -127,7 +144,10 @@ at::Tensor DtypeCast(const at::Tensor& src, at::ScalarType dtype) {
   if (src.scalar_type() == dtype) {
     return at::Tensor();
   }
-  if (!KunlunxinCopyDtype(src.scalar_type()) || !KunlunxinCopyDtype(dtype)) {
+  const bool index_to_float = src.scalar_type() == at::kLong && dtype == at::kFloat;
+  const bool bool_to_index = src.scalar_type() == at::kBool && dtype == at::kLong;
+  if (!index_to_float && !bool_to_index &&
+      (!KunlunxinCopyDtype(src.scalar_type()) || !KunlunxinCopyDtype(dtype))) {
     return at::Tensor();
   }
 
