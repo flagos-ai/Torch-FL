@@ -113,7 +113,7 @@ void check_cuda_graph_rng() {
 struct NativeCudaGraph::State {
   int device{-1};
   GRAPH_RUNTIME(Stream_t) capture_stream{nullptr};
-#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
+#if defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
   GRAPH_RUNTIME(Stream_t) last_replay_stream{nullptr};
 #endif
   GRAPH_RUNTIME(GraphExec_t) executable{nullptr};
@@ -234,7 +234,7 @@ void NativeCudaGraph::replay() {
   const auto stream = current_cuda_stream(state.device);
   TORCH_CHECK(!cuda_stream_capture_id(reinterpret_cast<Stream_t>(stream)),
               "CUDA Graph replay requires a stream outside capture");
-#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
+#if defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
   // Keep one ordered replay chain when the caller changes SDK streams.
   if (state.launched && stream != state.last_replay_stream) {
     check_cuda(GRAPH_RUNTIME(StreamWaitEvent)(stream, state.completion, 0),
@@ -249,7 +249,7 @@ void NativeCudaGraph::replay() {
     check_cuda(recorded, "Failed to record CUDA Graph replay completion");
   }
   state.launched = true;
-#if defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
+#if defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(USE_MUSA) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX)
   state.last_replay_stream = stream;
 #endif
 }

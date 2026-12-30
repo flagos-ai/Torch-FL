@@ -592,6 +592,9 @@ class BlockingCopyGuard {
 #if defined(USE_ASCEND)
     TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
                 "Blocking copies are unavailable during ACLGraph capture");
+#elif defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during CoreX graph capture");
 #elif defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
     TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
                 "Blocking copies are unavailable during MUSA Graph capture");
@@ -748,6 +751,22 @@ void CheckedMemcpy(void* dst, const void* src, size_t nbytes, MemcpyKind kind) {
   if (nbytes == 0) {
     return;
   }
+#if defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  // CoreX can return from a pageable host copy before the legacy queue
+  // finishes writing. Nonblocking graph streams do not wait on that queue.
+  if (kind == MemcpyHostToDevice) {
+    int device = 0;
+    TORCH_CHECK(::GetDevice(&device) == Success, "CoreX copy device lookup failed");
+    const auto stream = ::GetCurrentStreamForDevice(device);
+    if (stream && stream != ::GetDefaultStreamForDevice(device)) {
+      TORCH_CHECK(::MemcpyAsync(dst, src, nbytes, kind, stream) == Success,
+                  "CoreX host-to-device copy failed");
+      TORCH_CHECK(::StreamSynchronize(stream) == Success,
+                  "CoreX host-to-device copy synchronization failed");
+      return;
+    }
+  }
+#endif
   TORCH_CHECK(
       Memcpy(dst, src, nbytes, kind) == Success,
       "flagos: device memcpy failed (",

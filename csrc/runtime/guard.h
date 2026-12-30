@@ -13,7 +13,7 @@
 
 #if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include <mcr/mc_runtime_api.h>
-#elif (defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#elif (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include <cuda_runtime_api.h>
 #endif
 
@@ -107,7 +107,7 @@ namespace c10::flagos {
 constexpr unsigned kOwnedStreamFlags = musaStreamNonBlocking;
 #elif defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 constexpr unsigned kOwnedStreamFlags = mcStreamNonBlocking;
-#elif (defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#elif (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 constexpr unsigned kOwnedStreamFlags = cudaStreamNonBlocking;
 #else
 constexpr unsigned kOwnedStreamFlags = 0;
@@ -330,7 +330,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     TORCH_CHECK(::StreamCreateWithPriority(&stream, kOwnedStreamFlags, priority) == Success,
                 "accelerator stream creation failed");
 #else
-    ::StreamCreateWithPriority(&stream, 0, priority);
+    ::StreamCreateWithPriority(&stream, kOwnedStreamFlags, priority);
 #endif
     return MakePlatformDeviceStream(device, stream);
 #else
@@ -415,7 +415,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
       corex_priority = greatest;
     }
     Stream_t stream = nullptr;
-    ::StreamCreateWithPriority(&stream, 0, corex_priority);
+    ::StreamCreateWithPriority(&stream, kOwnedStreamFlags, corex_priority);
     return MakePlatformDeviceStream(device, stream);
 #endif
 #else

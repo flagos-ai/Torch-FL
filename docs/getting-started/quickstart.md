@@ -130,6 +130,13 @@ Serialize host calls to each graph. Captured allocations use a private pool
 that is retained through executable teardown. Warm every Native Host
 pointwise specialization before capturing it.
 
+On Iluvatar the build checks the CoreX graph API by compiling and linking
+against the chosen SDK, without opening a device. A missing ABI leaves graph
+capture unavailable. Capture contiguous device-to-device copies on a
+non-default stream; blocking transfers to or from the host are not supported
+during capture. Order input changes before replay, even when replay itself
+switches streams.
+
 On Hygon and MetaX, Torch-FL also supplies the CUDA graph context
 manager when PyTorch only provides placeholder bindings. The default
 capture mode is global. Each graph owns its pool and uses a side stream.
