@@ -16,10 +16,12 @@ no CI job and no published wheel.
 - **Kuiper SDK**: installed at `/usr/local/kuiper` by default. It must provide
   `include/tx_runtime.h` and `lib/libhpgr.so`. A different root is selected with
   the CMake cache variable `KUIPER_ROOT` (`-DKUIPER_ROOT=/path/to/kuiper`).
-- **FlagGems**: `flag_gems==5.4.0` (the version the routing tables were generated
-  against).
-- **FlagTree** `flagtree==0.7.0+tsingmicro3.6` supplies the TsingMicro Triton backend.
-- **Python** 3.10 matches the published TsingMicro FlagTree wheel.
+- **Python 3.12** is required by the published TsingMicro RC1 FlagTree wheel.
+  Create a new environment when upgrading from the Python 3.10 stack.
+- **FlagTree and FlagGems** use the RC1 builds in
+  [the version pins](../../../.github/version-pins.env). The FlagTree
+  `+tsingmicro3.7` suffix identifies the Triton backend. It does not specify
+  a Kuiper SDK version.
 - **Device access**: the TX8 runtime must see at least one device (`tsm_smi`
   lists them).
 - **Operating system**: Linux.
@@ -38,7 +40,8 @@ pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
 git clone https://github.com/flagos-ai/PyTorch-Plugin-FL.git
 cd PyTorch-Plugin-FL
 
-FLAGOS_ACCELERATOR=tsingmicro pip install --no-build-isolation -v -e .
+FLAGOS_ACCELERATOR=tsingmicro pip install --no-build-isolation -v -e . \
+  --extra-index-url https://resource.flagos.net/repository/flagos-pypi-230/simple/
 ```
 
 Build flags:
@@ -226,9 +229,8 @@ is otherwise indistinguishable from a workload that launched no kernels.
 
 - **No CI and no published wheel.** Every result in this guide is on-hardware
   measurement, not continuous validation.
-- **No FlagTree or FlagCX pin.** `setup.py` declares a plain `triton>=3.5.1` for
-  this platform, and FlagCX has no TsingMicro build in the version pins, so
-  distributed collectives are not validated.
+- **No FlagCX pin.** The Kuiper SDK version remains unverified. The published
+  FlagCX SDK variants require separate device and collective validation.
 - **No complex64 on the device.** The Triton backend has no complex pointer
   type; keep complex tensors on the CPU. The Qwen-Image-2.1 rope is the known
   workaround.

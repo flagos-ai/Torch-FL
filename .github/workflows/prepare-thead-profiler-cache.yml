@@ -52,16 +52,16 @@ jobs:
             printf '%s  %s\n' "$checksum" "$state/wheels/$name" | sha256sum --check
           }
           torch="torch-$CPU_TORCH_VERSION_DEFAULT+cpu-cp312-cp312-manylinux_2_28_x86_64.whl"
-          gems="flag_gems-$FLAGGEMS_VERSION_DEFAULT-py3-none-any.whl"
+          gems="$FLAGGEMS_WHEEL_DEFAULT"
           tree="flagtree-$FLAGTREE_VERSION_thead-cp312-cp312-linux_x86_64.whl"
           download "https://download-r2.pytorch.org/whl/cpu/$torch" "$torch" \
             ee40b8a4b4b2cf0670c6fd4f35a7ef23871af956fecb238fbf5da15a72650b1d &
           torch_pid=$!
           download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flag-gems/$FLAGGEMS_VERSION_DEFAULT/$gems" "$gems" \
-            7d3385bf613a9d2e1ea720d5dbf33dd9acae8da8310af60afcda6bf436bb0954 &
+            "$FLAGGEMS_WHEEL_SHA256_DEFAULT" &
           gems_pid=$!
           download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flagtree/$FLAGTREE_VERSION_thead/$tree" "$tree" \
-            ac6e822ca1ce02206a4db1cbc907027a8ff1f7718df1eaa4c58f27362d8e7938 &
+            "$FLAGTREE_WHEEL_SHA256_thead" &
           tree_pid=$!
           for pid in "$torch_pid" "$gems_pid" "$tree_pid"; do wait "$pid"; done
           python3.12 -m venv "$state/venv"

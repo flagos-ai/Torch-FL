@@ -3,6 +3,7 @@
 
 """Compile metadata-only host programs and compare their Python semantics."""
 
+import ast
 import builtins
 from errno import EAGAIN as IMPORTED_WIDTH
 import importlib.util
@@ -1375,3 +1376,100 @@ def test_optional_comparison_evaluates_both_operands_once(compiled_hosts, left, 
     assert compiled_hosts.OptionalCompareEffects(
         left, right
     ) == optional_comparison_effects(left, right)
+
+
+_ASCEND_MEAN_MODULE = """
+_INTEGER_MEAN_DTYPES = (torch.bool, torch.int32)
+
+
+def mean(x: Tensor, dtype: int) -> Tensor:
+    if x.dtype in _INTEGER_MEAN_DTYPES:
+        return x
+    return x.mean()
+
+
+def mean_dim(x: Tensor, dim: Optional[List[int]], keepdim: bool) -> Tensor:
+    dtype = x.dtype
+    if x.dtype in _INTEGER_MEAN_DTYPES:
+        return x
+    if dim is None or dim == [] or dim == ():
+        return mean(x, dtype=dtype)
+    N = math.prod(x.shape[i] for i in dim)
+    shape = [1 if i in dim else size for i, size in enumerate(x.shape) if keepdim or i not in dim]
+    M = math.prod(shape)
+    if N == 0:
+        return torch.full(shape, float("nan"))
+    return torch.full(shape, float(N * 100 + M))
+"""
+
+
+@pytest.mark.parametrize(
+    "provider", ["_ascend.ops.mean", "flag_gems.runtime.backend._ascend.ops.mean"]
+)
+def test_ascend_mean_metadata(compiled_hosts, monkeypatch, tmp_path, provider):
+    frontend = sys.modules["test_native_host_compiler.frontend"]
+    source = tmp_path / "mean.py"
+    source.write_text(_ASCEND_MEAN_MODULE)
+    digest = frontend.hashlib.sha256(source.read_bytes()).hexdigest()
+    monkeypatch.setattr(frontend, "_ASCEND_MEAN_SHA256", digest)
+    _, *functions = ast.parse(_ASCEND_MEAN_MODULE).body
+    with patch.object(frontend.inspect, "getsourcefile", return_value=str(source)):
+        for node in functions:
+            function = SimpleNamespace(__module__=provider, __name__=node.name)
+            frontend.lower_ascend_mean_metadata(function, node)
+    module = ast.Module(body=functions, type_ignores=[])
+    emitted = ast.unparse(ast.fix_missing_locations(module))
+    # Use the same Python frontend as the bundle compiler.
+    path = tmp_path / "lowered_mean.py"
+    path.write_text(
+        "from typing import List, Optional\nimport torch\nfrom torch import Tensor\n"
+        + emitted
+        + "\n"
+    )
+    spec = importlib.util.spec_from_file_location("lowered_mean", path)
+    lowered = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lowered)
+    mean_dim = torch.jit.script(lowered.mean_dim)
+    x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    for dims, keep in (([0], False), ([-1, 0], True), ([2, 0], False)):
+        result = mean_dim(x, dims, keep)
+        ref = x.mean(dim=dims, keepdim=keep)
+        n = x.numel() // ref.numel()
+        torch.testing.assert_close(result, torch.full_like(ref, n * 100 + ref.numel()))
+    for dims in (None, []):
+        torch.testing.assert_close(mean_dim(x, dims, False), x.mean())
+    assert mean_dim(torch.tensor(3.0), [-1], False).item() == 3
+    empty = torch.empty(2, 0, 3)
+    assert mean_dim(empty, [0], False).shape == (0, 3)
+    assert mean_dim(empty, [1], True).isnan().all()
+    integer = x.to(torch.int32)
+    torch.testing.assert_close(mean_dim(integer, [0], True), integer)
+    with pytest.raises(torch.jit.Error, match="multiple times"):
+        mean_dim(x, [0, -3], False)
+    with pytest.raises(torch.jit.Error, match="out of range"):
+        mean_dim(x, [1, 1, -4], True)
+
+
+@pytest.mark.parametrize(
+    "provider,name,pinned",
+    [
+        ("flag_gems.ops.mean", "mean_dim", True),
+        ("_ascend.ops.mean", "mean_dim_comm", True),
+        ("_ascend.ops.mean", "mean_dim", False),
+    ],
+)
+def test_ascend_mean_requires_published_source(
+    compiled_hosts, monkeypatch, tmp_path, provider, name, pinned
+):
+    frontend = sys.modules["test_native_host_compiler.frontend"]
+    source = tmp_path / "mean.py"
+    source.write_text(_ASCEND_MEAN_MODULE)
+    if pinned:
+        digest = frontend.hashlib.sha256(source.read_bytes()).hexdigest()
+        monkeypatch.setattr(frontend, "_ASCEND_MEAN_SHA256", digest)
+    node = ast.parse(_ASCEND_MEAN_MODULE).body[-1]
+    before = ast.dump(node)
+    function = SimpleNamespace(__module__=provider, __name__=name)
+    with patch.object(frontend.inspect, "getsourcefile", return_value=str(source)):
+        frontend.lower_ascend_mean_metadata(function, node)
+    assert ast.dump(node) == before

@@ -530,6 +530,52 @@ def test_source_manifest_records_published_line_endings(source_module):
     assert record["sha256"] == hashlib.sha256(published).hexdigest()
 
 
+def test_ascend_cat_device_guards(source_module, monkeypatch):
+    fixture = """
+def _cat_run_kernel(out, label):
+    return (
+        out.device.type == "npu",
+        out.device.type == "npu",
+        out.device.type == "npu",
+        out.device.type == "npu",
+        out.device.type != "cpu",
+        label == "npu",
+    )
+"""
+    digest = hashlib.sha256(fixture.encode()).hexdigest()
+
+    def compile_host(vendor, name, expected_digest):
+        monkeypatch.setattr(build, "_ASCEND_CAT_SHA256", expected_digest)
+        original = source_module(fixture, name)
+        source, record = build.source_module(original, "fg_aot", vendor=vendor)
+        assert record["sha256"] == digest
+        generated = {}
+        exec(source, generated)
+        return generated["_cat_run_kernel"]
+
+    def out(kind):
+        return types.SimpleNamespace(device=types.SimpleNamespace(type=kind))
+
+    name = "flag_gems.ops.cat"
+    selected = compile_host("ascend", name, digest)
+    for kind in ("flagos", "npu", "cpu", "cuda"):
+        assert selected(out(kind), kind) == (kind in ("flagos", "npu"),) * 4 + (
+            kind != "cpu",
+            kind == "npu",
+        )
+
+    for ordinary in (
+        compile_host("cuda", name, digest),
+        compile_host("ascend", "flag_gems.ops.other", digest),
+        compile_host("ascend", name, "0" * 64),
+    ):
+        assert ordinary(out("flagos"), "npu") == (False,) * 4 + (True, True)
+        assert ordinary(out("npu"), "npu") == (True,) * 6
+
+    with pytest.raises(ValueError, match="unexpected Ascend cat device guards"):
+        build._adapt_ascend_cat(ast.parse('out.device.type == "npu"'))
+
+
 def test_collect_modules_keeps_device_metadata_as_a_source_less_import(
     source_module, monkeypatch
 ):

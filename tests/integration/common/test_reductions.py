@@ -267,6 +267,30 @@ def test_mean_empty_input(shape):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_mean_noncontiguous_offset_view(dtype):
+    source = torch.arange(60, dtype=torch.int64).reshape(3, 4, 5).to(dtype)
+    device_source = source.to(DEVICE)
+    host = source[1:, :, 1:4].transpose(0, 2)
+    data = device_source[1:, :, 1:4].transpose(0, 2)
+    assert not data.is_contiguous()
+    assert data.storage_offset() != 0
+
+    expected = torch.mean(host, dim=(-1, 0), keepdim=True)
+    assert (expected != 0).all()
+    first = torch.mean(data, dim=(-1, 0), keepdim=True)
+    second = torch.mean(data, dim=(-1, 0), keepdim=True)
+
+    for result in (first, second):
+        assert result.device == DEVICE
+        assert result.dtype == dtype
+        assert result.shape == expected.shape
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    assert second.data_ptr() != first.data_ptr()
+    torch.testing.assert_close(device_source.cpu(), source, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize(
     "dtype,tolerance", [(torch.float32, 1e-5), (torch.float16, 1e-3)]
 )

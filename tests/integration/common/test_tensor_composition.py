@@ -408,6 +408,42 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_concat_step_two_column_slices(dtype):
+    host = torch.arange(30, dtype=dtype).reshape(5, 6)
+    device = host.to("flagos:0")
+    expected = torch.cat((host[:, ::2], host[:, 1::2]), dim=1)
+    actual = torch.cat((device[:, ::2], device[:, 1::2]), dim=1)
+    assert actual.device == device.device
+    assert actual.shape == expected.shape == (5, 6)
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_concat_grad_only_second_input():
+    first = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    second_host = torch.arange(6, 12, dtype=torch.float32).reshape(2, 3)
+    second_host.requires_grad_()
+    first_device = first.to("flagos:0")
+    second_device = second_host.detach().to("flagos:0").requires_grad_()
+    expected = torch.cat((first, second_host), dim=0)
+    actual = torch.cat((first_device, second_device), dim=0)
+    assert actual.device == second_device.device
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    cotangent = torch.arange(1, 13, dtype=torch.float32).reshape(4, 3) / 8
+    expected.backward(cotangent)
+    actual.backward(cotangent.to(actual.device))
+    assert second_device.grad.device == second_device.device
+    torch.testing.assert_close(
+        second_device.grad.cpu(), second_host.grad, rtol=0, atol=0
+    )
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
 @pytest.mark.parametrize("inplace", [False, True])
 def test_masked_fill_preserves_the_runtime_value(tensor_value, inplace):

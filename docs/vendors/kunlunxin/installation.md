@@ -239,8 +239,8 @@ reference on the device are routed. `KUNLUNXIN_FLAGGEMS_MEASURED` in
 records how it was produced and what it does and does not claim.
 
 The stack it runs on is provisioned by `set_env_kunlunxin.sh`, which installs
-FlagTree `0.7.0+xpu3.6` (the Triton build carrying the `xpu` backend) and
-FlagGems from the `flagos-pypi-kunlunxin` lane, and the build defines
+the pinned RC1 FlagTree (`+xpu3.6`) and FlagGems wheels from
+`flagos-pypi-230`. The build defines
 `FLAGGOS_FLAGGEMS_PYTHON` for this platform. The registration path is in place
 and empty rather than absent:
 

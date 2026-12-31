@@ -329,7 +329,7 @@ PY
 # Install only the binary release, never a source distribution or Git checkout.
 install_flag_gems() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
-    install_ci_release FLAGGEMS || return 1
+    install_ci_release FLAGGEMS DEFAULT || return 1
   elif flag_gems_installed; then
     echo "Using preinstalled FlagGems $FLAGGEMS_VERSION"
     return 0
@@ -529,9 +529,9 @@ verify_ci_wheelhouse() {
 }
 
 install_ci_release() {
-  local wheel_var="" checksum_var=""
-  wheel_var="${1}_WHEEL_${FLAGOS_ACCELERATOR:?}"
-  checksum_var="${1}_WHEEL_SHA256_${FLAGOS_ACCELERATOR}"
+  local target="${2:-${FLAGOS_ACCELERATOR:?}}" wheel_var="" checksum_var=""
+  wheel_var="${1}_WHEEL_${target}"
+  checksum_var="${1}_WHEEL_SHA256_${target}"
   verify_ci_wheelhouse --pinned-wheel "${!wheel_var:?}" "${!checksum_var:?}" || return 1
   pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
     --force-reinstall --no-deps --only-binary=:all: \

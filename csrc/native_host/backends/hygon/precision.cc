@@ -199,26 +199,26 @@ at::Tensor Entry_19(const at::Tensor & self, at::OptionalIntArrayRef dim, bool k
 
 py::list Bindings() {
   py::list result;
-  result.append(py::make_tuple("_foreach_add_.Scalar", "bcc216e4f2febe277c2bec1115879f761482e31846d82bc3bb61e0d39320b362", reinterpret_cast<uintptr_t>(&Entry_0), hits[0].load()));
-  result.append(py::make_tuple("_foreach_addcdiv_.ScalarList", "ee69c3b827f1030e72729ce533b4afb5f9284556f5d1017312dfd6d58568f1f7", reinterpret_cast<uintptr_t>(&Entry_1), hits[1].load()));
-  result.append(py::make_tuple("_foreach_addcmul_.Scalar", "0ac419ef2ce82fa32933e7c7d48c898539c2d1405e4983be4e7cb44b6f4bbeb2", reinterpret_cast<uintptr_t>(&Entry_2), hits[2].load()));
-  result.append(py::make_tuple("_foreach_div_.ScalarList", "4c0fdd791b0ec7e72ed8effbb36a334386e983c63db110dcb83f0ce7136f460c", reinterpret_cast<uintptr_t>(&Entry_3), hits[3].load()));
-  result.append(py::make_tuple("_foreach_lerp_.Scalar", "bedf4bc4588e564abed1b88d2c86c014dd11ab3b0ec6fcacff28f3ab4e14d8c8", reinterpret_cast<uintptr_t>(&Entry_4), hits[4].load()));
-  result.append(py::make_tuple("_foreach_mul_.Scalar", "030df2c23df1492680bfb42d0c7a2d6dbcb85a5385025e1855e92c6bd6ae9dc5", reinterpret_cast<uintptr_t>(&Entry_5), hits[5].load()));
-  result.append(py::make_tuple("_foreach_sqrt", "8472d7beb9a0cede6ce13a130c6bebbf78f1828ac28e82054123fdba8bab3f66", reinterpret_cast<uintptr_t>(&Entry_6), hits[6].load()));
-  result.append(py::make_tuple("_log_softmax", "b1065b07b2bd3ce7501f90355c2baa33c9b013fb18addee001a1885001366497", reinterpret_cast<uintptr_t>(&Entry_7), hits[7].load()));
-  result.append(py::make_tuple("_log_softmax_backward_data", "17fb8c89b0c8e16f77cc7601e9b2bd2162ee7383276f3f44cecfec19accda68e", reinterpret_cast<uintptr_t>(&Entry_8), hits[8].load()));
-  result.append(py::make_tuple("_softmax", "9520a3ff84af75b418a8fec1f64ec55d400ee4973cd77ae6439c45f68b82e032", reinterpret_cast<uintptr_t>(&Entry_9), hits[9].load()));
-  result.append(py::make_tuple("_softmax_backward_data", "f029f6fdc1772a5a9655f20203ff653b6be5b22ca64e38a65d698977e3664375", reinterpret_cast<uintptr_t>(&Entry_10), hits[10].load()));
-  result.append(py::make_tuple("bmm", "81375ce04d43c405b8e3fe1624cff0d6d6197b81f00d5c9ffb9da8819fb0b6ea", reinterpret_cast<uintptr_t>(&Entry_11), hits[11].load()));
-  result.append(py::make_tuple("cat", "423d9a79c4bd8d4d9a252a325c1c78a664f5f18972c3577329553ed3b8ed8ec6", reinterpret_cast<uintptr_t>(&Entry_12), hits[12].load()));
-  result.append(py::make_tuple("mean.dim", "ed8f1954346cee73722702d91815366e69861ea4a2b8ce46f4fbb39552447635", reinterpret_cast<uintptr_t>(&Entry_13), hits[13].load()));
-  result.append(py::make_tuple("mm", "3bb8ea7bed70b5415d9924850c49ab4a2b91290db241cc614c005b33136bcecd", reinterpret_cast<uintptr_t>(&Entry_14), hits[14].load()));
-  result.append(py::make_tuple("pow.Tensor_Scalar", "522413668101044dacdc05024a3e9e24a61ae5d8de3e774110f52cb8dfb14987", reinterpret_cast<uintptr_t>(&Entry_15), hits[15].load()));
-  result.append(py::make_tuple("random_.from", "815774e2e9343debe8c535372ddf5ed5cb4166abdd97953fe21fceb23b63aee4", reinterpret_cast<uintptr_t>(&Entry_16), hits[16].load()));
-  result.append(py::make_tuple("rsqrt", "afc4172fe421ea7da4f810028a3db1c3b8461f8f9518ef3c3f58bcfa4e34075f", reinterpret_cast<uintptr_t>(&Entry_17), hits[17].load()));
-  result.append(py::make_tuple("silu_backward", "00448b7ac1546227dbc65bd0cd1f0b0894196052087eef1607439953096fe27a", reinterpret_cast<uintptr_t>(&Entry_18), hits[18].load()));
-  result.append(py::make_tuple("sum.dim_IntList", "a1412ffc7c95a7825027543c2b0eedd8acfb3ed73735913c1f629e6cb93a9ec5", reinterpret_cast<uintptr_t>(&Entry_19), hits[19].load()));
+  result.append(py::make_tuple("_foreach_add_.Scalar", "a05a92d3c763939a46e4fbd1547b1eaa23eb1273ef8db545dfe8ba71551a2562", reinterpret_cast<uintptr_t>(&Entry_0), hits[0].load()));
+  result.append(py::make_tuple("_foreach_addcdiv_.ScalarList", "e08e79d374ef651b9d2d86b9da9dee6b679d8bc745aa78bd2f0cb154c7973f1e", reinterpret_cast<uintptr_t>(&Entry_1), hits[1].load()));
+  result.append(py::make_tuple("_foreach_addcmul_.Scalar", "a556fdc3ff0a515b943a3c14286bb9161f93f359c725af6dce9de5d8d463a460", reinterpret_cast<uintptr_t>(&Entry_2), hits[2].load()));
+  result.append(py::make_tuple("_foreach_div_.ScalarList", "2913751de83cd0fb51bb3d47dad877fa8c60a27b2253ecf6e7ddfcd7d402fddc", reinterpret_cast<uintptr_t>(&Entry_3), hits[3].load()));
+  result.append(py::make_tuple("_foreach_lerp_.Scalar", "8a195121c486b96953317231848e1ce9d2b4df076fdd35a8dba688c2146a9ee3", reinterpret_cast<uintptr_t>(&Entry_4), hits[4].load()));
+  result.append(py::make_tuple("_foreach_mul_.Scalar", "6936822a2e28124878809d9d0f9af94cfb8d47d1cbf181e2877ed6eb7d9e86e9", reinterpret_cast<uintptr_t>(&Entry_5), hits[5].load()));
+  result.append(py::make_tuple("_foreach_sqrt", "5e7e21de2c4a2948cd6061afba00bc89a13567e8b19682e324e1fa63278b3e75", reinterpret_cast<uintptr_t>(&Entry_6), hits[6].load()));
+  result.append(py::make_tuple("_log_softmax", "0c0e8b047b75a06d9027b1f092c362453a19d4721f76eeedd5f731326b001530", reinterpret_cast<uintptr_t>(&Entry_7), hits[7].load()));
+  result.append(py::make_tuple("_log_softmax_backward_data", "c26d6f5d100e2fb14a3571009b3efafef38c511bbc95d332e0489141706477af", reinterpret_cast<uintptr_t>(&Entry_8), hits[8].load()));
+  result.append(py::make_tuple("_softmax", "0a696c0160737517b675ce2783c0b0771ac782620718f7b5323e8e5430b36a8e", reinterpret_cast<uintptr_t>(&Entry_9), hits[9].load()));
+  result.append(py::make_tuple("_softmax_backward_data", "4d16d21995c6edc1cee9d8b853319f836804e5578082fdcf05b1996e4e5f514c", reinterpret_cast<uintptr_t>(&Entry_10), hits[10].load()));
+  result.append(py::make_tuple("bmm", "8f4fa980b59ca2af4449d62361d47739a4414a26636c19d938969d54ec342a2b", reinterpret_cast<uintptr_t>(&Entry_11), hits[11].load()));
+  result.append(py::make_tuple("cat", "feb56f73b057b263339185f19bd4e1ed6b27be14d72efc86b4ac13b7fe64e48d", reinterpret_cast<uintptr_t>(&Entry_12), hits[12].load()));
+  result.append(py::make_tuple("mean.dim", "296560a0e157d5f684817e1649b257ae5a86c04c89651d37ccd9e7a189e23e0a", reinterpret_cast<uintptr_t>(&Entry_13), hits[13].load()));
+  result.append(py::make_tuple("mm", "6c5ef1911403813f504cc73f76178c520ccf0bf634cf5b92de4bfe854c040e4f", reinterpret_cast<uintptr_t>(&Entry_14), hits[14].load()));
+  result.append(py::make_tuple("pow.Tensor_Scalar", "93d5bb9949920f5b3c0a32d08bc702b02218a79bd2ae1a23df6dfa2c8bbc473e", reinterpret_cast<uintptr_t>(&Entry_15), hits[15].load()));
+  result.append(py::make_tuple("random_.from", "9574cf1f4ca578d30e1ca39a40d9ecd5f8122cdc4471d8217fe46e3b5e807fb8", reinterpret_cast<uintptr_t>(&Entry_16), hits[16].load()));
+  result.append(py::make_tuple("rsqrt", "cd33d9b016f3d6c5d2c6b988fbfeee5d6117e84da82789efc4d7f7ea2a223fde", reinterpret_cast<uintptr_t>(&Entry_17), hits[17].load()));
+  result.append(py::make_tuple("silu_backward", "9dc8f86374a6bee806096c7c7b71fbc2b01bd0e266224f6ddb7fb195fd7a1d88", reinterpret_cast<uintptr_t>(&Entry_18), hits[18].load()));
+  result.append(py::make_tuple("sum.dim_IntList", "5d6e4449c52e6ece092b6c91b2e74a65d237f2b089e8c92bd7aa89098e5b6ede", reinterpret_cast<uintptr_t>(&Entry_19), hits[19].load()));
   return result;
 }
 }  // namespace at::native::flagos::vendor
