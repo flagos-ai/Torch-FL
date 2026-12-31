@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 35
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -30,7 +30,7 @@ jobs:
         run: timeout 12s python3 -I .github/scripts/ci/find_ascend_native_host_cache.py
       - name: Restore the previous Ascend CPU compiler cache
         if: steps.previous-cache.outputs.run != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -41,7 +41,7 @@ jobs:
       - name: Compile the pinned Ascend CPython hosts
         run: bash .github/scripts/prepare_ascend_native_host_cache.sh
       - name: Publish the verified Ascend CPU compiler snapshot
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         timeout-minutes: 2
         with:
           name: ${{ github.event_name == 'pull_request' && format('ascend-native-host-pr-cpu-cache-v2-{0}', github.sha) || 'ascend-native-host-cpu-cache-v2' }}
