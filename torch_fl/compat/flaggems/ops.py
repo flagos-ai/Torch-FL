@@ -818,12 +818,13 @@ def patch_metax_amp(accelerator: str) -> None:
         output_padding,
         groups,
     ):
-        # The overrideable im2col autotuner can exceed MACA's launch limits.
+        # The overrideable im2col autotuner can exceed MACA's per-thread
+        # private memory limit, including for FP32 with or without a bias.
         if (
             input.device.type == "flagos"
             and input.ndim == 4
             and not transposed
-            and input.dtype in (torch.float16, torch.bfloat16)
+            and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
         ):
             return flag_gems.conv2d(
                 input,

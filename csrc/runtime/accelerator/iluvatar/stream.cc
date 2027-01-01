@@ -14,13 +14,9 @@
 
 // The Iluvatar corex stream registry.
 //
-// Everything else in this file talks to corex's CUDA-shaped C runtime
-// (cuda_runtime.h, linked as libcudart.so.10.2) and to nothing else. That is the
-// point of the file existing: the backend used to take its current stream from
-// torch (`c10::cuda::getCurrentCUDAStream`), which made every iluvatar build link
-// libtorch_cuda.so and libc10_cuda.so -- neither of which a CPU torch wheel
-// ships. A build that links them cannot be loaded by an interpreter running
-// torch 2.x+cpu, so the platform had no compliant test environment at all.
+// CoreX 4.5 can return cudaErrorNotSupported from the runtime stream API.
+// Use its driver for stream operations and share the runtime primary context
+// with allocations, events and kernel launches. Neither API needs CUDA torch.
 //
 // The shape is Kunlunxin's (runtime/accelerator/kunlunxin/stream.cc), because the
 // problem is the same one: a vendor runtime with no torch behind it still has to
@@ -39,6 +35,7 @@
 
 #include <flagos.h>
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include "iluvatar_context.h"
 
 #include <mutex>
@@ -47,14 +44,14 @@
 namespace {
 
 std::mutex stream_mutex;
-std::unordered_map<int, cudaStream_t> default_streams;
-thread_local std::unordered_map<int, cudaStream_t> current_streams;
+std::unordered_map<int, CUstream> default_streams;
+thread_local std::unordered_map<int, CUstream> current_streams;
 
 // A stream is bound to the device that was current when it was created, so the
 // creating call has to run on `device` even when another one is current --
 // which is the normal case, since the registry is queried for a device other
 // than the caller's on every multi-device run.
-cudaStream_t get_default_stream(int device) {
+CUstream get_default_stream(int device) {
   std::lock_guard<std::mutex> lock(stream_mutex);
   auto it = default_streams.find(device);
   if (it != default_streams.end()) {
@@ -69,14 +66,14 @@ cudaStream_t get_default_stream(int device) {
     return nullptr;
   }
 
-  cudaStream_t stream = nullptr;
-  const cudaError_t create_err = cudaStreamCreate(&stream);
+  CUstream stream = nullptr;
+  const CUresult create_err = cuStreamCreate(&stream, 0);
 
   if (previous_device != device) {
     cudaSetDevice(previous_device);
   }
 
-  if (create_err != cudaSuccess) {
+  if (create_err != CUDA_SUCCESS) {
     // Do NOT cache the failure: a cached null would pin an unusable default
     // stream for this device for the rest of the process, with no retry after a
     // transient create failure clears. Returning without inserting lets the next
@@ -105,7 +102,7 @@ Stream_t GetCurrentStreamForDevice(int device) {
 }
 
 Error_t SetCurrentStreamForDevice(int device, Stream_t stream) {
-  current_streams[device] = reinterpret_cast<cudaStream_t>(stream);
+  current_streams[device] = reinterpret_cast<CUstream>(stream);
   return Success;
 }
 
@@ -114,36 +111,36 @@ Error_t StreamCreateWithPriority(
     unsigned int flags,
     int priority) {
   c10::flagos::iluvatar::EnsureIluvatarContext();
-  cudaError_t err = cudaStreamCreateWithPriority(
-      reinterpret_cast<cudaStream_t*>(stream), flags, priority);
-  return (err == cudaSuccess) ? Success : ErrorUnknown;
+  const auto err = cuStreamCreateWithPriority(
+      reinterpret_cast<CUstream*>(stream), flags, priority);
+  return (err == CUDA_SUCCESS) ? Success : ErrorUnknown;
 }
 
 Error_t StreamCreate(Stream_t* stream) {
   c10::flagos::iluvatar::EnsureIluvatarContext();
-  cudaError_t err = cudaStreamCreate(reinterpret_cast<cudaStream_t*>(stream));
-  return (err == cudaSuccess) ? Success : ErrorUnknown;
+  const auto err = cuStreamCreate(reinterpret_cast<CUstream*>(stream), 0);
+  return (err == CUDA_SUCCESS) ? Success : ErrorUnknown;
 }
 
 Error_t StreamGetPriority(Stream_t stream, int* priority) {
   c10::flagos::iluvatar::EnsureIluvatarContext();
-  cudaError_t err =
-      cudaStreamGetPriority(reinterpret_cast<cudaStream_t>(stream), priority);
-  return (err == cudaSuccess) ? Success : ErrorUnknown;
+  const auto err =
+      cuStreamGetPriority(reinterpret_cast<CUstream>(stream), priority);
+  return (err == CUDA_SUCCESS) ? Success : ErrorUnknown;
 }
 
 Error_t StreamDestroy(Stream_t stream) {
   c10::flagos::iluvatar::EnsureIluvatarContext();
-  cudaError_t err = cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream));
-  return (err == cudaSuccess) ? Success : ErrorUnknown;
+  const auto err = cuStreamDestroy(reinterpret_cast<CUstream>(stream));
+  return (err == CUDA_SUCCESS) ? Success : ErrorUnknown;
 }
 
 Error_t StreamQuery(Stream_t stream) {
   c10::flagos::iluvatar::EnsureIluvatarContext();
-  cudaError_t err = cudaStreamQuery(reinterpret_cast<cudaStream_t>(stream));
-  if (err == cudaSuccess) {
+  const auto err = cuStreamQuery(reinterpret_cast<CUstream>(stream));
+  if (err == CUDA_SUCCESS) {
     return Success;
-  } else if (err == cudaErrorNotReady) {
+  } else if (err == CUDA_ERROR_NOT_READY) {
     return ErrorNotReady;
   }
   return ErrorUnknown;
@@ -151,16 +148,15 @@ Error_t StreamQuery(Stream_t stream) {
 
 Error_t StreamSynchronize(Stream_t stream) {
   c10::flagos::iluvatar::EnsureIluvatarContext();
-  cudaError_t err =
-      cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream));
-  return (err == cudaSuccess) ? Success : ErrorUnknown;
+  const auto err = cuStreamSynchronize(reinterpret_cast<CUstream>(stream));
+  return (err == CUDA_SUCCESS) ? Success : ErrorUnknown;
 }
 
 Error_t StreamWaitEvent(Stream_t stream, Event_t event, unsigned int flags) {
   c10::flagos::iluvatar::EnsureIluvatarContext();
-  cudaError_t err = cudaStreamWaitEvent(
-      reinterpret_cast<cudaStream_t>(stream),
-      reinterpret_cast<cudaEvent_t>(event),
+  const auto err = cuStreamWaitEvent(
+      reinterpret_cast<CUstream>(stream),
+      reinterpret_cast<CUevent>(event),
       flags);
-  return (err == cudaSuccess) ? Success : ErrorUnknown;
+  return (err == CUDA_SUCCESS) ? Success : ErrorUnknown;
 }

@@ -745,7 +745,8 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         try:
             index = (
                 torch.accelerator.current_device_index()
-                if _platform.build_info().uses_nvidia_sdk
+                if isinstance(self._inner, _SingleRankCollectives)
+                or _platform.build_info().uses_nvidia_sdk
                 else torch.cuda.current_device()
             )
             device = torch.device("privateuseone", max(index, 0))
@@ -756,18 +757,20 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
     def _build_inner(self, store, rank, world_size, timeout):
         """Create the inner backend and return the view-conversion function.
 
-        Table-driven by GEMS_VENDOR (see _VENDOR_PROFILES). An NVIDIA Native Host
-        group uses local device copies at size one and FlagCX at larger sizes.
-        Other builds try FlagCX, the vendor's native backend, then staged gloo. The returned
+        Table-driven by GEMS_VENDOR (see _VENDOR_PROFILES). Iluvatar and NVIDIA
+        Native Host groups use local device copies at size one. Larger NVIDIA
+        Native Host groups require FlagCX. The general order is FlagCX, the
+        vendor's native backend, then staged gloo. The returned
         callable maps a flagos (privateuseone) tensor to the physical device view
         the chosen inner backend expects; it is the identity for tensors already
         off flagos, and None for the staged tier, which converts operands itself.
         """
         vendor = os.environ.get("GEMS_VENDOR", _DEFAULT_VENDOR)
         prof = _get_profile(vendor)
-        independent_nvidia = _platform.build_info().uses_nvidia_sdk
+        build = _platform.build_info()
+        independent_nvidia = build.uses_nvidia_sdk
 
-        if independent_nvidia and world_size == 1:
+        if world_size == 1 and (independent_nvidia or build.vendor == "iluvatar"):
             self._inner = _SingleRankCollectives(store, timeout)
             return None
 

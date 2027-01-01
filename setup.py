@@ -771,6 +771,7 @@ _NATIVE_HOST_CONFIG_VENDORS = (
     "cambricon",
     "hygon",
     "iluvatar",
+    "kunlunxin",
     "metax",
     "nvidia",
     "thead",
@@ -950,7 +951,6 @@ class BuildExtWithCmake(_build_ext):
 
     def _build_native_hosts(self):
         destination = os.path.abspath(BASE_DIR if self.inplace else self.build_lib)
-        self._stage_native_host_config(destination, "kunlunxin", native=False)
         self._stage_native_host_config(destination, "biren", native=False)
         if not _env_module().flag("FLAGOS_BUILD_NATIVE_HOST"):
             for vendor in _NATIVE_HOST_CONFIG_VENDORS:

@@ -290,6 +290,33 @@ def test_native_indexed_reduction_admits_only_the_bound_kernel(tmp_path, monkeyp
         loader.Hosts.resolve(hosts, Kernel())
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_hygon_flash_forward_binds_the_published_host(monkeypatch, native):
+    from unittest.mock import Mock
+
+    published = Mock(return_value=(Mock(),))
+    compiled = Mock(return_value=(Mock(),))
+    hosts = SimpleNamespace(resolve=Mock(return_value=compiled)) if native else None
+    monkeypatch.setitem(
+        sys.modules, "flag_gems", SimpleNamespace(_flash_attention_forward=published)
+    )
+    monkeypatch.setitem(
+        sys.modules, "torch_fl.native_host", SimpleNamespace(_hosts=hosts)
+    )
+    path = PATH.parents[1] / "accelerator/hygon/_attention.py"
+    forward = runpy.run_path(str(path))["flash_forward"]
+    inputs = [Mock() for _ in range(3)]
+    packed = [x.transpose.return_value.contiguous.return_value for x in inputs]
+    packed[0].size.return_value = 64
+    result = forward(*inputs, False)
+    target = compiled if native else published
+    if native:
+        hosts.resolve.assert_called_once_with(published)
+        published.assert_not_called()
+    target.assert_called_once_with(*packed, None, None, 64, 64, 0.0, False, False)
+    assert result is target.return_value[0].transpose.return_value
+
+
 def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
 
@@ -322,11 +349,49 @@ def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     assert resolved.overloads == {"2": rank_two._index_add_wrapper}
 
 
-@pytest.mark.parametrize("family", ["scatter", "scatter_add"])
-def test_native_scatter_binds_the_staged_rank(monkeypatch, family):
+def test_native_index_put_binds_only_staged_broadcast_signatures(monkeypatch):
+    _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
+    module = "flag_gems.ops.index_put"
+    source = type("IndexPutFunction", (), {"__module__": module})
+    compiled = type("CompiledIndexPut", (), {})
+    keys = (
+        "inp_rank_3_indices_len_2_index_rank_2",
+        "inp_rank_3_indices_len_1_index_rank_1",
+    )
+    wrappers = {key: object() for key in keys}
+    functions = {f"_index_put_wrapper_{k}": v for k, v in wrappers.items()}
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.objects = {}
+    hosts.gather_ranks = hosts.padding_ranks = {}
+    hosts.index_copy_ranks = hosts.index_add_ranks = {}
+    hosts.scatter_ranks = hosts.scatter_add_ranks = {}
+    hosts.nonzero_ranks = hosts.index_ranks = {}
+    hosts.index_put_ranks = {"3": "rank_three"}
+    hosts.originals = {module: SimpleNamespace(IndexPutFunction=source)}
+    hosts.modules = {
+        module: SimpleNamespace(IndexPutFunction=compiled),
+        "rank_three": SimpleNamespace(**functions, _index_put_wrapper_extra=object()),
+    }
+    hosts.manifest = {"modules": {"rank_three": {"functions": list(functions)}}}
+    original = source()
+    original.overloads = {"obsolete": object()}
+    resolved = hosts.resolve(original)
+    assert isinstance(resolved, compiled)
+    assert resolved.overloads == wrappers
+
+
+@pytest.mark.parametrize(
+    "module,family,rank",
+    [
+        ("flag_gems.ops.scatter", "scatter", "3"),
+        ("flag_gems.ops.scatter_add", "scatter_add", "3"),
+        ("_hygon.ops.scatter", "hygon_scatter", "1"),
+        ("flag_gems.runtime.backend._hygon.ops.scatter", "hygon_scatter", "1"),
+    ],
+)
+def test_native_scatter_binds_the_staged_rank(monkeypatch, module, family, rank):
     _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
 
-    module = f"flag_gems.ops.{family}"
     source = type("ScatterFunction", (), {"__module__": module})
     compiled = type("CompiledScatter", (), {})
     wrapper = object()
@@ -338,20 +403,28 @@ def test_native_scatter_binds_the_staged_rank(monkeypatch, family):
     hosts.padding_ranks = {}
     hosts.index_copy_ranks = {}
     hosts.index_add_ranks = {}
-    hosts.scatter_ranks = {}
+    hosts.index_put_ranks = {}
+    hosts.scatter_ranks = {"1": "generic"}
+    hosts.hygon_scatter_ranks = {}
     hosts.scatter_add_ranks = {}
-    setattr(hosts, f"{family}_ranks", {"3": "rank_three"})
-    hosts.originals = {module: SimpleNamespace(ScatterFunction=source)}
+    setattr(hosts, f"{family}_ranks", {rank: "selected"})
+    hosts.originals = {
+        "flag_gems.ops.scatter": SimpleNamespace(ScatterFunction=object()),
+        module: SimpleNamespace(ScatterFunction=source),
+    }
+    wrapper_name = f"_{family.removeprefix('hygon_')}_wrapper"
     hosts.modules = {
         module: SimpleNamespace(ScatterFunction=compiled),
-        "rank_three": SimpleNamespace(**{f"_{family}_wrapper": wrapper}),
+        "generic": SimpleNamespace(_scatter_wrapper=object()),
+        "selected": SimpleNamespace(**{wrapper_name: wrapper}),
     }
     original = source()
-    original.overloads = {}
+    original.overloads = {rank: object()}
 
     resolved = hosts.resolve(original)
     assert isinstance(resolved, compiled)
-    assert resolved.overloads == {"3": wrapper}
+    assert resolved.overloads == {rank: wrapper}
+    assert original.overloads[rank] is not wrapper
 
 
 @pytest.mark.parametrize("method", ["_make_launchers", "_coordinate_descent_tuning"])

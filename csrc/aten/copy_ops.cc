@@ -180,7 +180,8 @@ static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
   if (src == at::kShort && dst == at::kShort) return true;
   if (HygonFp64CopyFor(src, dst)) return true;
 #endif
-#if defined(FLAGOS_ACCEL_CUDA)
+#if defined(FLAGOS_ACCEL_CUDA) || \
+    ((defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS))
   // FlagGems radix sort uses unsigned prefix offsets on the GPU.
   if (src == at::kUInt32 || dst == at::kUInt32) {
     const auto other = src == at::kUInt32 ? dst : src;
@@ -1001,8 +1002,6 @@ at::Tensor _copy_from(
   TORCH_CHECK(self.defined(), "Source tensor (self) is not defined.");
   TORCH_CHECK(dst.defined(), "Destination tensor (dst) is not defined.");
 
-#if defined(USE_DCU) || defined(USE_MPS) || defined(USE_ASCEND) || \
-    defined(USE_GCU) || defined(USE_ILUVATAR) || defined(USE_BIREN)
   // A conjugate destination stores the conjugate of the logical source.
   // Convert both views to the equivalent copy into physical storage.
   if (dst.is_privateuseone() && dst.is_conj()) {
@@ -1011,7 +1010,6 @@ at::Tensor _copy_from(
     at::native::flagos::_copy_from(physical_src, physical_dst, non_blocking);
     return dst;
   }
-#endif
 
   // Raw memcpy copies storage bytes and therefore bypasses lazy Conjugate and
   // Negative math bits. Materialize those bits once before entering any of the

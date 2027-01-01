@@ -164,15 +164,10 @@ elseif(_flagos_is_kunlunxin)
   target_link_directories(${LIBRARY_NAME} PRIVATE ${XPU_LIB_DIR})
   target_link_libraries(${LIBRARY_NAME} PRIVATE xpurt)
 elseif(_flagos_is_iluvatar)
-  # Iluvatar corex: the SDK ships a *usable* CUDA runtime (cuda_runtime.h +
-  # libcudart.so.10.2 at /usr/local/corex), which is what iluvatar/ is built
-  # against -- but not torch's CUDA, which is what it deliberately avoids. The
-  # platform owns its per-device streams (iluvatar/stream.cc) instead of reading
-  # c10::cuda's, so libflagos.so carries no c10::cuda symbol and the wheel can
-  # link the CPU torch. Link the corex shim rather than find_package, which
-  # would want a CUDA toolkit the corex-only host does not provide.
+  # Use the CoreX runtime for devices, memory and events, and its driver for
+  # streams. Both are supplied by CoreX without a dependency on CUDA torch.
   target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR})
-  target_link_libraries(${LIBRARY_NAME} PRIVATE ${CUDA_RUNTIME_LIB})
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${CUDA_RUNTIME_LIB} cuda)
 elseif(_flagos_is_biren)
   find_package(Threads REQUIRED)
   target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR})

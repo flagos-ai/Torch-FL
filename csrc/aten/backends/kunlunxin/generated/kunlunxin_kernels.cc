@@ -587,6 +587,16 @@ at::Tensor MmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat2) {
     }
   }
 #endif
+  // XDNN rescales small FP32 matrices, perturbing even exact integer products.
+  // Use the published FP32 kernel for products that fit a single small tile.
+  if (self.scalar_type() == at::kFloat && mat2.scalar_type() == at::kFloat &&
+      self.dim() == 2 && mat2.dim() == 2 && self.size(1) == mat2.size(0) &&
+      self.size(0) <= 64 && self.size(1) <= 64 && mat2.size(1) <= 64 &&
+      self.numel() && mat2.numel()) {
+    if (auto published = mm_dispatcher.KernelFor(Backend::kFlagGems)) {
+      return published(self, mat2);
+    }
+  }
   const at::ScalarType result_dtype = at::result_type(self, mat2);
   if (!kunlunxin::KunlunxinSupportsMatmulDtype(result_dtype)) {
     return at::mm(self.cpu(), mat2.cpu()).to(self.device());
@@ -914,7 +924,8 @@ REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kKunlunxin,
 
 at::Tensor PrivSoftmaxKernelKunlunxin(
     const at::Tensor& self, int64_t dim, bool half_to_float) {
-  if (!at::isFloatingType(self.scalar_type()) ||
+  // XDNN exposes a Double tensor descriptor but its softmax rejects FP64.
+  if (self.scalar_type() == at::kDouble || !at::isFloatingType(self.scalar_type()) ||
       !kunlunxin::KunlunxinSupportsDtype(self.scalar_type())) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_softmax>::call(
         self, dim, half_to_float);
@@ -977,7 +988,8 @@ REGISTER_IMPL_TO_DISPATCHER(PrivSoftmaxBackwardDataOutFn, priv_softmax_backward_
 
 at::Tensor PrivLogSoftmaxKernelKunlunxin(
     const at::Tensor& self, int64_t dim, bool half_to_float) {
-  if (!at::isFloatingType(self.scalar_type()) ||
+  // XDNN exposes a Double tensor descriptor but its softmax rejects FP64.
+  if (self.scalar_type() == at::kDouble || !at::isFloatingType(self.scalar_type()) ||
       !kunlunxin::KunlunxinSupportsDtype(self.scalar_type())) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_log_softmax>::call(
         self, dim, half_to_float);

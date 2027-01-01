@@ -7,6 +7,9 @@
 #include "fallback.h"
 #include "route.h"
 
+#include <ATen/MemoryOverlap.h>
+#include <runtime/generator.h>
+
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include <native_host/cuda_graph.h>
 #endif
@@ -67,6 +70,19 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
               "CPU fallback is unavailable during CUDA Graph capture: ", op.schema());
   if (event) event->reason = "device_check";
 #endif
+  // Validate before CPU staging erases the original devices, including
+  // those of empty tensors in a mixed cat argument list.
+  if (op.schema().name() == "aten::cat") {
+    const auto& args = op.schema().arguments();
+    const auto& tensors = torch::jit::peek(*stack, 0, args.size());
+    if (tensors.isTensorList()) {
+      std::optional<c10::Device> device;
+      for (const auto& tensor : tensors.toTensorVector()) {
+        c10::impl::check_and_update_common_device(
+            device, tensor, "aten::cat", "tensors");
+      }
+    }
+  }
   CheckNllDevices(op.schema(), *stack);
   if (event) event->reason = "cpu_fallback_disallowed";
   TORCH_CHECK(CpuFallbackAllowed(),
@@ -78,6 +94,24 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         ? schema.name()
         : schema.name() + "." + schema.overload_name();
     fprintf(stderr, "[flagos cpu_fallback] %s\n", name.c_str());
+  }
+  // If the wheel leaves random_.from unclaimed, CPU staging must consume
+  // the selected device generator without advancing the global CPU stream.
+  const auto& schema = op.schema();
+  if (schema.name() == "aten::random_" && schema.overload_name() == "from") {
+    const auto count = schema.arguments().size();
+    const auto& output = torch::jit::peek(*stack, 0, count).toTensor();
+    if (output.numel() != 0) {
+      at::assert_no_internal_overlap(output);
+      // Validate bounds with ATen before reserving a seed, including casts.
+      const auto low = torch::jit::peek(*stack, 1, count).toInt();
+      const auto high = torch::jit::peek(*stack, 2, count).toOptional<int64_t>();
+      at::empty({0}, output.options().device(at::kCPU)).random_(low, high);
+      auto& generator = torch::jit::peek(*stack, 3, count);
+      const auto seed = c10::flagos::ReserveSeed(
+          generator.toOptional<at::Generator>(), output.get_device());
+      generator = at::detail::createCPUGenerator(seed);
+    }
   }
   if (event) {
     event->effective = "cpu_fallback";

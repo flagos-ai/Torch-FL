@@ -514,7 +514,7 @@ def prepare_dispatch(accelerator: str):
 
     No Python-layer FlagGems registration happens here: every FlagGems op is
     dispatched through the C++ stub path, addressed per overload by
-    FLAGOS_BACKEND_CONFIG. Only the GCU runtime shims below are installed eagerly.
+    FLAGOS_BACKEND_CONFIG. MUSA and GCU also need eager runtime shims.
     """
     if _env.flag("FLAGOS_DISABLE_FLAGGEMS_PY"):
         return
@@ -523,6 +523,20 @@ def prepare_dispatch(accelerator: str):
 
     if importlib.util.find_spec("flag_gems") is None:
         # flag_gems not installed, will use cpu_fallback
+        return
+
+    if accelerator == "mthreads":
+        # Importing FlagGems can initialize the device before the package has
+        # published its name. Reflection padding checks that name against both
+        # tensors. Keep the MUSA runtime detector and stream API unchanged.
+        gems = sys.modules.get("flag_gems")
+        if (
+            getattr(gems, "vendor_name", None) == "mthreads"
+            and getattr(gems, "device", None) == "musa"
+        ):
+            import torch
+
+            gems.device = torch._C._get_privateuse1_backend_name()
         return
 
     # GCU FlagGems uses the C++ dispatcher path. Its generated kernels are

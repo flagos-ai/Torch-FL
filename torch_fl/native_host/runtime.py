@@ -93,13 +93,26 @@ def argument_key(value):
     return type(value), value
 
 
+_TRITON_DTYPE_PREFIX = "__flagos_triton_dtype__:"
+
+
+def _triton_dtype_key(value):
+    from triton import language
+
+    if isinstance(value, language.dtype):
+        # Public attribute names can differ from dtype.name (float32 vs fp32).
+        for name, dtype in vars(language).items():
+            if dtype is value:
+                return _TRITON_DTYPE_PREFIX + name
+    return value
+
+
 def _triton_dtype_constant(value):
-    prefix = "__flagos_triton_dtype__:"
-    if type(value) is not str or not value.startswith(prefix):
+    if type(value) is not str or not value.startswith(_TRITON_DTYPE_PREFIX):
         return value
     from triton import language
 
-    name = value[len(prefix) :]
+    name = value[len(_TRITON_DTYPE_PREFIX) :]
     dtype = getattr(language, name, None)
     if not isinstance(dtype, language.dtype):
         raise ValueError("unknown Triton dtype in Native Host launch: " + name)
@@ -154,16 +167,16 @@ class KernelEntry:
     def warmup(self, *args, **kwargs):
         return self.original.warmup(*args, **kwargs)
 
-    def restore_constexpr_types(self, args, kwargs):
+    def map_constexpr_types(self, args, kwargs, convert=_triton_dtype_constant):
         constexpr = {p.name for p in self.params if p.is_constexpr}
         values = tuple(
-            _triton_dtype_constant(value)
+            convert(value)
             if i < len(self.params) and self.params[i].is_constexpr
             else value
             for i, value in enumerate(args)
         )
         options = {
-            name: _triton_dtype_constant(value) if name in constexpr else value
+            name: convert(value) if name in constexpr else value
             for name, value in kwargs.items()
         }
         return values, options
@@ -178,6 +191,13 @@ class KernelEntry:
         nvidia_autotuner = (
             type(wrapper) is Autotuner
             and _launcher.backend_contract()["vendor"] == "nvidia"
+        )
+        selector = callable(fixed) and (
+            nvidia_autotuner
+            or (
+                (lib_tuner or type(wrapper) is Autotuner)
+                and _launcher.backend_contract()["vendor"] in {"ascend", "hygon"}
+            )
         )
         if (lib_tuner and not self.permit_single_config) or (
             not lib_tuner and fixed is None and not nvidia_autotuner
@@ -194,25 +214,28 @@ class KernelEntry:
             or getattr(wrapper, "user_defined_post_hook", False)
             or getattr(wrapper, "reset_to_zero", ())
             or getattr(wrapper, "restore_value", ())
-            or getattr(wrapper, "early_config_prune", None) is not None
+            or (
+                not selector
+                and getattr(wrapper, "early_config_prune", None) is not None
+            )
             or getattr(wrapper, "perf_model", None) is not None
         ):
             return None
         configs = wrapper.configs
         cost_model_mode = lib_tuner and wrapper._flagtune_mode is TuningMode.COST_MODEL
         if cost_model_mode:
-            from flag_gems.flagtune.inference import cost_model
-
             # Use the published tuner's legal runtime candidate domain.
             if getattr(wrapper, "early_config_prune", None) is not None:
                 return None
+            from flag_gems.flagtune.inference import cost_model
+
             try:
                 configs = cost_model.runtime_candidates(
                     wrapper, wrapper._flagtune_op_name, options
                 )
             except RuntimeError:
                 return None
-        if fixed is not None:
+        if fixed is not None and not selector:
             return next(
                 (
                     config
@@ -222,8 +245,7 @@ class KernelEntry:
                 None,
             )
         if nvidia_autotuner and len(configs) > 1:
-            # Use the same shape and dtype key as Autotuner.run. A miss still
-            # belongs to Triton so it can benchmark and select a configuration.
+            # Honor an existing choice for the same shape and dtype key.
             named = {**dict(zip(wrapper.arg_names, args)), **options}
             named = {
                 name: value
@@ -235,7 +257,15 @@ class KernelEntry:
                 str(value.dtype) for value in named.values() if hasattr(value, "dtype")
             )
             config = wrapper.cache.get(key)
-            return config if config is not None and config.pre_hook is None else None
+            if config is not None:
+                return config if config.pre_hook is None else None
+            if not selector:
+                return None
+        if selector:
+            config = fixed(wrapper, args, options)
+            if config is None or config.pre_hook is not None:
+                return None
+            return config if any(config is c for c in configs) else None
         if cost_model_mode:
             # The cost model skips prediction for a singleton. Preserve
             # existing tuning when it could select another configuration.
@@ -289,7 +319,7 @@ class KernelEntry:
         if kwargs["warmup"]:
             return False
         device = _C._get_device()
-        values, options = self.restore_constexpr_types(args, kwargs)
+        values, options = self.map_constexpr_types(args, kwargs)
         if self.permit_single_config and getattr(
             self.entry, "_has_flagtune_tuner", False
         ):
@@ -347,10 +377,15 @@ class KernelEntry:
     def run(self, *args, grid, **kwargs):
         kwargs.setdefault("warmup", False)
         if kwargs["warmup"]:
-            values, options = self.restore_constexpr_types(args, kwargs)
+            values, options = self.map_constexpr_types(args, kwargs)
             return self.original.run(*values, grid=grid, **options)
         device = _C._get_device()
         native = self.native_cache.run(args, kwargs, grid, device)
+        if native is None and self.compile_before_enqueue:
+            # A helper can choose a dtype at runtime, outside the frontend's
+            # constant folding. Use the same key as a literal tl.dtype.
+            args, kwargs = self.map_constexpr_types(args, kwargs, _triton_dtype_key)
+            native = self.native_cache.run(args, kwargs, grid, device)
         if isinstance(native, bytes) and self.prepare_native(
             *args, grid=grid, **kwargs
         ):
@@ -363,7 +398,7 @@ class KernelEntry:
             tuple((k, argument_key(v)) for k, v in sorted(kwargs.items())),
         )
         variant = self.cache.get(key)
-        values, options = self.restore_constexpr_types(args, kwargs)
+        values, options = self.map_constexpr_types(args, kwargs)
         if variant is None:
             # Only a specialization miss enters the original compiler/tuner.
             kernel, constants = self.entry.run(*values, grid=grid, **options)
@@ -610,8 +645,16 @@ class PointwiseOverload:
                 )
                 tiles_per_cta = (num_tiles + num_ctas - 1) // num_ctas
             num_warps = warp_heuristic(tile_size)
-            for tensor in tensors:
+            # Mirror PointwiseSchedule for tensor subclasses on the newer XPU ABI.
+            broadcast_flags = (
+                getattr(owner, "_native_pointwise_kunlunxin", False)
+                and "in0_broadcast" in self.kernel.arg_names
+            )
+            for i, tensor in enumerate(tensors):
                 strides = tensor.stride()
+                if broadcast_flags and i < len(inputs):
+                    scalar = not any(strides) and outputs[0].dtype != torch.bool
+                    options[f"in{i}_broadcast"] = scalar
                 parameters.extend(strides)
                 if config.prefer_block_pointer and not config.prefer_1d_tile:
                     parameters.extend(stride_order(strides) if ndim >= 2 else (0,))

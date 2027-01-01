@@ -281,6 +281,14 @@ def _backend_is_built(backend: str) -> bool:
 
 def _effective_route(op: str, dtype: str | None) -> str:
     base = _conf_route(op)
+    # Dispatcher::Alternative uses the Python slot when the optional C++
+    # kernel is absent. Only a missing base slot permits this substitution.
+    if (
+        base == "flaggems_cpp"
+        and not _backend_is_built(base)
+        and _backend_is_built("flaggems")
+    ):
+        base = "flaggems"
     if dtype is None:
         return base
     selected = _conf_route(op, dtype)

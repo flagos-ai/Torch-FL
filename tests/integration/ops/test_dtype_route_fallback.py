@@ -510,8 +510,9 @@ class TestGcuInt64Fallback:
         """
         fp32 = gcu_routes["torch.float32"]
         for op in self._MOVED_OPS:
-            assert fp32[op] == routed_backend(op), (
-                f"{op} on float32 ran on {fp32[op]}, conf says {routed_backend(op)}"
+            expected = routed_backend(op, dtype="Float")
+            assert fp32[op] == expected, (
+                f"{op} on float32 ran on {fp32[op]}, conf says {expected}"
             )
 
     @pytest.mark.gcu

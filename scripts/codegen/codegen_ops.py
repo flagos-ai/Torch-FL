@@ -162,6 +162,49 @@ def _metax_tf32_prelude(op):
     )
 
 
+def _metax_bf16_batch_prelude(op):
+    # Even an aligned BF16 dot can leave a nonzero residual on exact
+    # cancellation. Keep the product and bias in FP32 until the final store.
+    if op in ("bmm", "bmm.out"):
+        operands = ("self", "mat2")
+        product = "at::bmm(self.to(at::kFloat), mat2.to(at::kFloat))"
+    elif op in ("baddbmm", "baddbmm_"):
+        operands = ("self", "batch1", "batch2")
+        product = (
+            "at::baddbmm(self.to(at::kFloat), batch1.to(at::kFloat), "
+            "batch2.to(at::kFloat), beta, alpha)"
+        )
+    else:
+        return ""
+    condition = " &&\n      ".join(
+        f"{name}.scalar_type() == at::kBFloat16" for name in operands
+    )
+    store = "    return result.to(at::kBFloat16);\n"
+    if op == "bmm.out":
+        store = (
+            "    TORCH_CHECK(out.scalar_type() == self.scalar_type() && out.device() == self.device(),\n"
+            '                "bmm(): out must match the input dtype and device");\n'
+            "    at::assert_no_internal_overlap(out);\n"
+            "    at::assert_no_partial_overlap(out, self);\n"
+            "    at::assert_no_partial_overlap(out, mat2);\n"
+            "    at::native::resize_output(out, result.sizes());\n"
+            "    return out.copy_(result);\n"
+        )
+    elif op == "baddbmm_":
+        store = (
+            '    TORCH_CHECK(self.sizes().equals(result.sizes()), "baddbmm_(): cannot expand the destination");\n'
+            "    return self.copy_(result);\n"
+        )
+    return (
+        "#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+        f"  if ({condition}) {{\n"
+        f"    auto result = {product};\n"
+        f"{store}"
+        "  }\n"
+        "#endif\n"
+    )
+
+
 def _dot_contract_prelude(op, args):
     """Return (prelude_lines, rename_map) widening K for _DOT_CONTRACT_PADDED_OPS.
 
@@ -1664,24 +1707,14 @@ def gen_flaggems_python_kernel(
                 f"{_HYGON_VECTOR_ROUTES[op]}\n#endif\n" + prelude
             )
         if op == "_cdist_forward":
-            # FlagGems infers a batch size with reshape(-1, rows, features).
-            # Empty features give zero distance, including broadcast batches.
-            prelude += """#if defined(USE_ILUVATAR)
-  if (!x1.numel() || !x2.numel()) {
-    TORCH_CHECK(x1.dim() >= 2 && x2.dim() >= 2 && x1.size(-1) == x2.size(-1),
-                "cdist requires matrices with matching feature counts");
-    TORCH_CHECK(x1.is_floating_point() && x2.is_floating_point() && x1.device() == x2.device(),
-                "cdist requires floating tensors on the same device");
-    TORCH_CHECK(p >= 0 && (!compute_mode || (*compute_mode >= 0 && *compute_mode <= 2)),
-                "invalid cdist p or compute mode");
-    auto shape = at::infer_size_dimvector(x1.sizes().slice(0, x1.dim() - 2),
-                                          x2.sizes().slice(0, x2.dim() - 2));
-    shape.push_back(x1.size(-2));
-    shape.push_back(x2.size(-2));
-    return at::zeros(shape, x1.options());
-  }
-#endif
-"""
+            # The published host flattens the batch with view(-1, rows, cols).
+            # ATen handles empty axes before flattening and validates the input.
+            prelude += (
+                "#if defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
+                "  if (x1.numel() == 0 || x2.numel() == 0)\n"
+                "    return at::native::_cdist_forward(x1, x2, p, compute_mode);\n"
+                "#endif\n"
+            )
         if op == "_euclidean_dist":
             # The published FlagGems kernel only accepts matrices. ATen's
             # decomposition preserves batch broadcasting and operand layouts.
@@ -1734,7 +1767,13 @@ def gen_flaggems_python_kernel(
                 )
             prelude += (
                 "    // Preserve original input and bound values until NaNs have been restored.\n"
-                f"    auto result = {source}(self, {operands});\n"
+                "#if defined(USE_ASCEND)\n"
+                "    // The pointwise host uses linear offsets for gapped views.\n"
+                "    const auto input = self.contiguous();\n"
+                "#else\n"
+                "    const auto& input = self;\n"
+                "#endif\n"
+                f"    auto result = {source}(input, {operands});\n"
                 f"    return CopyClampInplaceResult(self, result, {str(tensor_bounds).lower()});\n"
                 "  }\n"
             )
@@ -1794,7 +1833,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU) || defined(USE_ILUVATAR)
+            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -1812,6 +1851,13 @@ def gen_flaggems_python_kernel(
   }
 #endif
 """
+        if op == "all.dim":
+            prelude += """#if defined(USE_KUNLUNXIN)
+  // XPU all_dim can mark a row with a single false value as fully masked.
+  if (self.scalar_type() == at::kBool && self.dim() && self.numel())
+    return at::logical_not(at::any(at::logical_not(self), dim, keepdim));
+#endif
+"""
         if op in ("any", "any.dim", "any.dims"):
             dims, keep = {
                 "any": ("std::nullopt", "false"),
@@ -1819,7 +1865,8 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_ASCEND) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || \\\n"
+                "    defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1830,7 +1877,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "fill_.Scalar":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_KUNLUNXIN)\n"
                 "  if (self.is_complex()) {\n"
                 "    const auto z = value.toComplexDouble();\n"
                 "    auto parts = at::native::flagos::view_as_real(self);\n"
@@ -1842,11 +1889,15 @@ def gen_flaggems_python_kernel(
             )
         if op == "zero_":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_ILUVATAR)\n"
+                "  // Triton cannot bind complex pointers. Zero both components through a storage alias.\n"
                 "  if (self.is_complex()) {\n"
-                "    at::native::flagos::view_as_real(self).zero_();\n"
+                "    auto parts = at::native::flagos::view_as_real(self.is_conj() ? self.conj() : self);\n"
+                "    parts.zero_();\n"
                 "    return self;\n"
                 "  }\n"
+                "#if defined(USE_MUSA)\n"
+                "  // The published MUSA zero kernel writes linear offsets. Scalar fill honors strides.\n"
+                "  if (!self.is_contiguous()) return self.fill_(0);\n"
                 "#endif\n"
             )
         if op == "ones":
@@ -1928,6 +1979,45 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op == "_linalg_eigvals":
+            prelude += """#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_CUDA)
+  // The published host calls the registered eigvals kernel again on PrivateUse1.
+  // The independent FlagGems QR implementation computes both outputs.
+  TORCH_CHECK(self.dim() >= 2 && self.size(-2) == self.size(-1),
+              "linalg.eigvals expects batches of square matrices");
+  TORCH_CHECK(self.scalar_type() == at::kFloat,
+              "FlagGems QR eigvals requires float32 input");
+  if (self.numel() == 0)
+    return at::empty(self.sizes().slice(0, self.dim() - 1), self.options().dtype(at::kComplexFloat));
+  return std::get<0>(at::linalg_eig(self));
+#endif
+"""
+        if op == "linalg_ldl_factor_ex":
+            prelude += """#if defined(FLAGOS_ACCEL_METAX)
+  // The published batch launcher reserves one info slot for the entire
+  // batch. Give each matrix its own single-matrix launch and status.
+  if (self.dim() > 2 && self.size(-1) == self.size(-2)) {
+    const auto n = self.size(-1);
+    auto ld = at::empty(self.sizes(), self.options());
+    auto pivots = at::empty(self.sizes().slice(0, self.dim() - 1), self.options().dtype(at::kInt));
+    auto info = at::zeros(self.sizes().slice(0, self.dim() - 2), self.options().dtype(at::kInt));
+    if (self.numel() == 0) return {ld, pivots, info};
+    const auto batch = info.numel();
+    auto inputs = self.reshape({batch, n, n});
+    auto factors = ld.view({batch, n, n});
+    auto indices = pivots.view({batch, n});
+    auto statuses = info.view({batch});
+    for (int64_t i = 0; i < batch; ++i) {
+      auto [factor, pivot, status] = at::linalg_ldl_factor_ex(
+          inputs[i].contiguous(), hermitian, check_errors);
+      factors[i].copy_(factor);
+      indices[i].copy_(pivot);
+      statuses[i].copy_(status);
+    }
+    return {ld, pivots, info};
+  }
+#endif
+"""
         if op in ("cumsum", "cumsum.out"):
             destination = ""
             call = (
@@ -1967,7 +2057,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
                 "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2002,13 +2092,39 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        # The published Iluvatar backend declares fp64_enabled=False. These
+        # arithmetic kernels accept double pointers but silently compute zeros
+        # or infinities. Keep strict Native Host rejection in cpu_fallback.
+        if op in (
+            "add.Tensor",
+            "mul.Tensor",
+            "exp",
+            "exp_",
+            "exp.out",
+            "reciprocal",
+            "reciprocal_",
+            "sum",
+            "sum.dim_IntList",
+        ):
+            schema = op.replace(".", "_")
+            prelude += (
+                "#if defined(USE_ILUVATAR)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(\n"
+                f"        {call_args(args)});\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op in ("exp", "exp_", "exp.out"):
             helper = "torch_fl.compat.flaggems.exponential.exp_double"
+            out_guards = (
+                " || defined(USE_GCU) || defined(USE_KUNLUNXIN)" if op != "exp" else ""
+            )
             prelude += (
                 "  if (self.scalar_type() == at::kDouble) {\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \\\n"
                 "    defined(USE_GCU) || defined(USE_ILUVATAR) || \\\n"
-                "    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)\n"
+                f"    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU){out_guards}\n"
             )
             if op == "exp":
                 prelude += (
@@ -2027,8 +2143,20 @@ def gen_flaggems_python_kernel(
                     )
                 prelude += "    at::assert_no_internal_overlap(out);\n"
                 if op == "exp.out":
+                    prelude += "    at::native::resize_output(out, self.sizes());\n"
+                prelude += (
+                    "#if defined(USE_GCU)\n"
+                    "    // GCU cannot lower FP64 pointwise arguments. Use the functional\n"
+                    "    // exp route before casting or writing into a possibly strided view.\n"
+                    "    return out.copy_(at::exp(self));\n"
+                    "#elif defined(USE_KUNLUNXIN)\n"
+                    "    // The XPU host narrows to FP32 and the FP64 device library lacks exp2.\n"
+                    '    TORCH_CHECK(CpuFallbackAllowed(), "exp: XPU does not support FP64 exponential");\n'
+                    "    return out.copy_(at::exp(self.cpu()).to(out.scalar_type()));\n"
+                    "#else\n"
+                )
+                if op == "exp.out":
                     prelude += (
-                        "    at::native::resize_output(out, self.sizes());\n"
                         "    const auto out_type = out.scalar_type();\n"
                         "    if (out_type != at::kDouble && out_type != at::kFloat &&\n"
                         "        out_type != at::kHalf && out_type != at::kBFloat16) {\n"
@@ -2049,6 +2177,7 @@ def gen_flaggems_python_kernel(
                     "#endif\n"
                     f'    CallPythonOp_Generic("{helper}", {{self, out}});\n'
                     "    return out;\n"
+                    "#endif\n"
                 )
             prelude += "#endif\n  }\n"
         if op == "leaky_relu":
@@ -2080,16 +2209,17 @@ def gen_flaggems_python_kernel(
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_DCU) || \\\n"
+                "    defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
             )
-        if op == "amin":
+        if op in ("amin", "amax"):
             # Validate axes before the provider computes its reduction width.
             prelude += (
                 "  if (self.numel() == 0) {\n"
-                '    at::native::zero_numel_check_dims(self, dim, "amin()");\n'
+                f'    at::native::zero_numel_check_dims(self, dim, "{op}()");\n'
                 "  }\n"
                 "  const auto axes = at::native::make_dim_mask(dim, self.dim());\n"
                 "  if (self.dim() == 0) return self.clone();\n"
@@ -2097,6 +2227,35 @@ def gen_flaggems_python_kernel(
                 "    return at::empty(at::native::shape_from_dim_mask(self, axes, keepdim), self.options());\n"
                 "  }\n"
             )
+        if op == "amin":
+            prelude += """#if defined(USE_ASCEND)
+  // The published host treats [] as no reduction and uses iinfo for integers.
+  at::DimVector all_dims;
+  if (dim.empty()) {
+    for (int64_t d = 0; d < self.dim(); ++d) all_dims.push_back(d);
+    dim = all_dims;
+  }
+  if (self.scalar_type() == at::kBool)
+    return at::amin(self.to(at::kInt), dim, keepdim).to(at::kBool);
+#elif defined(USE_KUNLUNXIN)
+  // XPU amin accumulates in FP32. The indexed reduction preserves integer bits
+  // but reads at most 4096 elements along its innermost dimension per launch.
+  if (self.scalar_type() == at::kInt || self.scalar_type() == at::kLong) {
+    auto result = self;
+    for (int64_t axis = self.dim() - 1; axis >= 0; --axis) {
+      if (!axes[axis]) continue;
+      while (result.size(axis) > 4096) {
+        std::vector<at::Tensor> partial;
+        for (const auto& block : result.split(4096, axis))
+          partial.push_back(std::get<0>(at::min(block, axis, true)));
+        result = at::cat(partial, axis);
+      }
+      result = std::get<0>(at::min(result, axis, keepdim));
+    }
+    return result;
+  }
+#endif
+"""
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -2121,6 +2280,31 @@ def gen_flaggems_python_kernel(
                 f'  if (FlagGemsRejectsOpDtype("{op}", self.scalar_type())) {{\n'
                 f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(self, dim, keepdim);\n"
                 "  }\n"
+            )
+        # These published reductions narrow FP64 inputs to float. GCU also
+        # cannot lower the FP64 atomic used by scatter_reduce.
+        double_reductions = {
+            "_softmax": "self, dim, half_to_float",
+            "linalg_vector_norm": "self, ord, dim, keepdim, dtype",
+            "scatter_reduce.two": "self, dim, index, src, reduce, include_self",
+        }
+        if op in double_reductions:
+            schema = op.replace(".", "_")
+            guard = (
+                "defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || "
+                "defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)"
+            )
+            if op == "scatter_reduce.two":
+                guard += " || defined(USE_GCU)"
+            elif op == "linalg_vector_norm":
+                guard += " || defined(USE_KUNLUNXIN)"
+            prelude += (
+                f"#if {guard}\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(\n"
+                f"        {double_reductions[op]});\n"
+                "  }\n"
+                "#endif\n"
             )
         nvidia_training_calls = {
             "_softmax": "TryOrderedSoftmax(self, dim, half_to_float, false)",
@@ -2236,7 +2420,8 @@ def gen_flaggems_python_kernel(
             # An empty reduction needs both the additive identity and ATen's
             # integral promotion, even when the backend returns the input dtype.
             prelude += (
-                "#if defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || \\\n"
+                "    defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)\n"
                 "  if (self.numel() == 0) {\n"
                 "    const auto reduction_dtype = dtype.value_or(\n"
                 "        c10::isIntegralType(self.scalar_type(), true)\n"
@@ -2326,7 +2511,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_PPU)\n"
                 "  if (!alpha.isIntegral(false))\n"
                 "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
                 "#endif\n"
@@ -2420,6 +2605,8 @@ def gen_flaggems_python_kernel(
                 "    }\n"
                 "  }\n"
                 "#endif\n"
+                "  // The published mean_dim host accepts an empty list for all axes, but not None.\n"
+                "  if (!dim.has_value()) dim = at::IntArrayRef{};\n"
                 "#if defined(USE_DCU)\n"
                 "  const auto output_dtype = dtype.value_or(self.scalar_type());\n"
                 '  TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");\n'
@@ -2651,7 +2838,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "topk":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  // Padding can tie real infinities in the published FP32 selector.\n"
                 "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
                 "    const auto width = self.size(dim);\n"
@@ -2664,7 +2851,16 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
-        elif op == "sort.stable":
+        elif op in ("sort", "sort.stable"):
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
+                "  if (self.numel() == 0) {\n"
+                "    at::maybe_wrap_dim(dim, self.dim());\n"
+                "    return {at::empty_like(self), at::empty_like(self, self.options().dtype(at::kLong))};\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "sort.stable":
             # FlagGems makes the result contiguous even for a transposed
             # input. ATen's sort metadata preserves the dense stride order.
             prelude += (
@@ -2711,8 +2907,23 @@ def gen_flaggems_python_kernel(
             # kernel and retain the exact FP32 arithmetic.
             prelude += (
                 "#if defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  bool device_multiply = MulTensorFnSource.Available();\n"
+                "#if defined(FLAGOS_ACCEL_CUDA)\n"
+                "  // The CUDA wheel can run the published multiply without a typed source slot.\n"
+                '  device_multiply = device_multiply || GetBackendForOp("mul.Tensor") == Backend::kFlagGems;\n'
+                "#endif\n"
+                "#if defined(FLAGOS_ACCEL_PPU)\n"
+                "  // PPU exposes addcmul without mul.Tensor. A negative zero addend\n"
+                "  // preserves signed zero and rounds each FP32 product just once.\n"
+                "  if (!device_multiply && self.scalar_type() == at::kFloat &&\n"
+                "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) &&\n"
+                '      exponent.toDouble() == 3.0 && GetBackendForOp("addcmul") == Backend::kFlagGems) {\n'
+                "    const auto zero = at::full({}, -0.0, self.options());\n"
+                "    return at::addcmul(zero, at::addcmul(zero, self, self), self);\n"
+                "  }\n"
+                "#endif\n"
                 "  if (self.scalar_type() == at::kFloat &&\n"
-                "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && MulTensorFnSource.Available()) {\n"
+                "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && device_multiply) {\n"
                 "    const auto power = exponent.toDouble();\n"
                 "    if (power == 1.0) return self.clone(at::MemoryFormat::Preserve);\n"
                 "    if (power == 2.0) return at::mul(self, self);\n"
@@ -2894,7 +3105,27 @@ def gen_flaggems_python_kernel(
             },
         )
         body = f"  auto result = {call};\n  UnboxToFlagos(result);\n  return result;"
-        return finish(body)
+        prelude = ""
+        if op == "zeros_like":
+            # The published like-factory ABI always passes memory_format=None.
+            # Honor an explicit layout without changing that launch signature.
+            prelude = (
+                "  const bool explicit_format = memory_format && *memory_format != at::MemoryFormat::Preserve;\n"
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  if (explicit_format || !self.is_contiguous()) {\n"
+                "#else\n"
+                "  if (explicit_format) {\n"
+                "#endif\n"
+                "    auto out = at::empty_like(self, dtype, layout, device, pin_memory, memory_format);\n"
+                "    if (out.numel() && out.is_non_overlapping_and_dense()) {\n"
+                "      out.as_strided({out.numel()}, {1}).zero_();\n"
+                "    } else if (out.numel()) {\n"
+                "      out.zero_();\n"
+                "    }\n"
+                "    return out;\n"
+                "  }\n"
+            )
+        return finish(body, prelude)
 
     if category == "random_inplace":
         # The typed source ABI carries only the tensor and scalar parameters.
@@ -3108,6 +3339,7 @@ def gen_flaggems_python_kernel(
             )
         layout_prelude += "#endif\n"
     layout_prelude = _metax_tf32_prelude(op) + layout_prelude
+    layout_prelude = _metax_bf16_batch_prelude(op) + layout_prelude
     if category == "out_variant_gemsout" and op in _FLAGGEMS_REFLECTION_OUT_DIMS:
         dims = _FLAGGEMS_REFLECTION_OUT_DIMS[op]
         layout_prelude += (
@@ -3324,18 +3556,47 @@ def gen_flaggems_python_kernel(
             "  return expanded;\n"
             "#endif\n"
         )
-    if op in ("repeat_interleave.Tensor", "silu"):
-        # The Kunlunxin kernels read flat offsets, including for column views
-        # and convolution outputs sliced to remove right padding.
-        arg = "repeats" if op == "repeat_interleave.Tensor" else "self"
+        # The published scatter assumes valid counts and ignores output_size.
+        # Validate its prefix sums on device before it can allocate or write.
+        layout_prelude += """\
+#if defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU) || (defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS))
+  TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
+  TORCH_CHECK(repeats.scalar_type() == at::kInt || repeats.scalar_type() == at::kLong,
+              "repeat_interleave expects int32 or int64 repeats");
+  const auto size = repeats.numel();
+  if (!size) return at::empty({0}, repeats.options());
+  const auto dense_input = repeats.contiguous();
+  int64_t length;
+  if (size == 1) {
+    length = repeats.item<int64_t>();
+    TORCH_CHECK(length >= 0, "repeat_interleave: repeats can not be negative");
+  } else {
+    const auto prefix = at::cumsum(dense_input, 0, at::kLong);
+    const auto decreases = at::lt(prefix.slice(0, 1), prefix.slice(0, 0, size - 1));
+    const auto count = at::sum(decreases, at::IntArrayRef{0}, false, at::kLong);
+    const auto metadata = at::stack({prefix.select(0, 0), prefix.select(0, -1), count}).cpu();
+    const auto* values = metadata.const_data_ptr<int64_t>();
+    TORCH_CHECK(values[0] >= 0 && values[2] == 0,
+                "repeat_interleave: repeats can not be negative or overflow int64");
+    length = values[1];
+  }
+  TORCH_CHECK(!output_size || *output_size == length, "allocated size does not match required size");
+  if (!length) return at::empty({0}, repeats.options());
+#else
+  const auto& dense_input = repeats;
+#endif
+"""
+        layout_names["repeats"] = "dense_input"
+    if op == "silu":
+        # Kunlunxin SiLU needs a dense input after slicing convolution padding.
         layout_prelude += (
             "#if defined(USE_KUNLUNXIN)\n"
-            f"  const auto dense_input = {arg}.contiguous();\n"
+            "  const auto dense_input = self.contiguous();\n"
             "#else\n"
-            f"  const auto& dense_input = {arg};\n"
+            "  const auto& dense_input = self;\n"
             "#endif\n"
         )
-        layout_names[arg] = "dense_input"
+        layout_names["self"] = "dense_input"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -3489,7 +3750,7 @@ def gen_flaggems_python_kernel(
         # ATen resizes a transform axis with zero padding before dispatching
         # to _fft_c2c or _fft_c2r. Preserve both components on the device.
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_ILUVATAR)\n"
+            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
             "  if (self.is_complex() && value.equal(0)) {\n"
             "    at::DimVector real_pad{0, 0};\n"
             "    real_pad.append(pad.begin(), pad.end());\n"
@@ -3566,10 +3827,18 @@ def gen_flaggems_python_kernel(
                 "  // The published FP32 kernel loses precision near +/-1 and writes dense storage.\n"
                 "  if (self.scalar_type() == at::kFloat) {\n"
                 "    if (const auto native = erfinv_inplace_dispatcher.KernelFor(Backend::kAscend)) {\n"
-                "      auto dense = self.contiguous();\n"
+                "      at::assert_no_internal_overlap(self);\n"
+                "      auto dense = self.clone(at::MemoryFormat::Contiguous);\n"
                 "      native(dense);\n"
-                "      if (!dense.is_same(self)) self.copy_(dense);\n"
-                "      return self;\n"
+                "      // Refine the inaccurate ACLNN interval with one Newton step on erfc.\n"
+                "      // Beyond |y| = 3, native values already match the FP32 reference\n"
+                "      // and refinement can amplify differences at the last few input ulps.\n"
+                "      const auto x = self.abs();\n"
+                "      const auto y = dense.abs();\n"
+                "      const auto residual = y.erfc() - (1.0 - x);\n"
+                "      const auto correction = residual * (y * y).exp() * 0.886226925452758;\n"
+                "      const auto tail = y.ge(2.0).logical_and(y.lt(3.0));\n"
+                "      return self.copy_(at::where(tail, dense + dense.sign() * correction, dense));\n"
                 "    }\n"
                 "  }\n"
                 "#endif\n"
@@ -3577,6 +3846,9 @@ def gen_flaggems_python_kernel(
                 "  const auto dtype = self.scalar_type();\n"
                 "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
                 '    TORCH_CHECK(false, "Kunlunxin FlagGems erfinv_ requires Float, Half or BFloat16");\n'
+                '  constexpr auto provider = "erfinv_";\n'
+                "#elif defined(FLAGOS_ACCEL_METAX)\n"
+                "  // The vendor approximation loses accuracy near the FP32 endpoints.\n"
                 '  constexpr auto provider = "erfinv_";\n'
                 "#else\n"
                 f'  constexpr auto provider = "{gems_func}";\n'
@@ -3636,10 +3908,29 @@ def gen_flaggems_python_kernel(
             )
         make = ", ".join(f"result[{i}]" for i in range(n))
         correction = ""
-        if op == "aminmax":
+        if op == "linalg_ldl_factor_ex":
+            # The HCU host can return the batch info without raising on a
+            # singular factor. Only a checked call should inspect that status.
+            correction = (
+                "#if defined(USE_DCU)\n"
+                "  if (check_errors && result[2].numel()) {\n"
+                "    TORCH_CHECK(!at::any(result[2].ne(0)).item<bool>(),\n"
+                '                "torch.linalg.ldl_factor_ex: factorization failed with nonzero info");\n'
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "aminmax":
             # The pinned provider can ignore NaNs in dimensioned reductions.
             # Ascend's ordinary route has an on-device comparison for x != x.
             correction = (
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  // The XPU global min/max kernels also ignore NaNs. Inspect logical elements only.\n"
+                "  if (global_nonempty && self.is_floating_point()) {\n"
+                "    const auto has_nan = at::any(at::isnan(reduction_input));\n"
+                "    const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), self.options());\n"
+                "    return {at::where(has_nan, nan, result[0]), at::where(has_nan, nan, result[1])};\n"
+                "  }\n"
+                "#endif\n"
                 "  if (reduction_dim && self.numel() != 0 && self.is_floating_point()) {\n"
                 "#if defined(USE_ASCEND)\n"
                 "    const auto nan_mask = at::ne(reduction_input, reduction_input);\n"
@@ -4603,6 +4894,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <c10/util/strides.h>",
         "#include <ATen/ops/empty_strided.h>",
         "#include <ATen/ops/ones.h>",
+        "#include <ATen/ops/cumsum.h>",
+        "#include <ATen/ops/stack.h>",
         "#include <cmath>",
         "#include <limits>",
     ):
@@ -4699,6 +4992,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         if header not in refreshed.split(_OUT_ADAPTER_MARKER, 1)[0]:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
+        "#include <ATen/ops/_cdist_forward_native.h>",
         "#include <c10/util/bit_cast.h>",
         "#include <ATen/DimVector.h>",
         "#include <ATen/native/Padding.h>",
@@ -4725,8 +5019,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("leaky_relu.out", "out_variant", set()),
         ("relu", "functional_pure", set()),
         ("any", "functional_pure", set()),
+        ("all.dim", "functional_pure", set()),
         ("any.dim", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
+        ("_cdist_forward", "functional_pure", set()),
+        ("_linalg_eigvals", "functional_pure", set()),
         ("nonzero", "functional_pure", set()),
         ("kthvalue", "tuple_return", set()),
         ("topk", "tuple_return", set()),
@@ -4743,6 +5040,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("masked_scatter_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
+        ("baddbmm", "functional_pure", set()),
+        ("baddbmm_", "inplace", {"beta", "alpha"}),
         ("constant_pad_nd", "functional_pure", set()),
         ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
@@ -4790,6 +5089,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("pow.Tensor_Scalar", "functional_pure", set()),
         ("reciprocal_", "inplace", set()),
         ("reciprocal", "functional_pure", set()),
+        ("repeat_interleave.Tensor", "functional_pure", {"output_size"}),
         ("rsqrt", "functional_pure", set()),
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
@@ -4800,6 +5100,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("zero_", "inplace", set()),
         ("randn_like", "like_factory", {"self"}),
         ("rand_like", "like_factory", {"self"}),
+        ("zeros_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("index_select", "functional_pure", set()),
         ("logsumexp", "functional_pure", set()),
@@ -4811,6 +5112,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
+        ("amax", "functional_pure", set()),
         ("amin", "functional_pure", set()),
         ("aminmax", "tuple_return", set()),
         ("argmax", "functional_pure", set()),
@@ -4843,8 +5145,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "leaky_relu.out": "leaky_relu_out",
                 "relu": "relu",
                 "any": "any",
+                "all.dim": "all_dim",
                 "any.dim": "any_dim",
                 "any.dims": "any_dims",
+                "_cdist_forward": "_cdist_forward",
+                "_linalg_eigvals": "_linalg_eigvals",
                 "nonzero": "nonzero",
                 "kthvalue": "kthvalue",
                 "topk": "topk",
@@ -4861,6 +5166,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "masked_scatter_": "masked_scatter_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
+                "baddbmm": "baddbmm",
+                "baddbmm_": "baddbmm_",
                 "constant_pad_nd": "constant_pad_nd",
                 "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",
@@ -4907,6 +5214,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
                 "reciprocal_": "reciprocal_",
                 "reciprocal": "reciprocal",
+                "repeat_interleave.Tensor": "repeat_interleave_tensor",
                 "rsqrt": "rsqrt",
                 "silu": "silu",
                 "sqrt": "sqrt",
@@ -4917,11 +5225,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "zero_": "zero_",
                 "randn_like": "randn_like",
                 "rand_like": "rand_like",
+                "zeros_like": "zeros_like",
                 "index_copy_": "index_copy_",
                 "index_select": "index_select",
                 "logsumexp": "logsumexp",
                 "nll_loss_backward": "nll_loss_backward",
-                "_cdist_forward": "_cdist_forward",
                 "_euclidean_dist": "_euclidean_dist",
                 "_softmax": "softmax",
                 "_softmax_backward_data": "softmax_backward",
@@ -4929,6 +5237,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "isinf": "isinf",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",
+                "amax": "amax",
                 "amin": "amin",
                 "aminmax": "aminmax",
                 "argmax": "argmax",
@@ -5303,6 +5612,23 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
             "  }\n"
             "#endif\n"
         )
+    if op in ("add.Tensor", "sub.Tensor", "add_.Tensor", "sub_.Tensor"):
+        # Validate before both ACLNN and the published FlagGems host can cast
+        # alpha or broadcast an in-place destination to the result shape.
+        prelude += (
+            "#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)\n"
+            "  if (!alpha.isIntegral(false))\n"
+            "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
+        )
+        if op in ("add_.Tensor", "sub_.Tensor"):
+            prelude += (
+                "  if (!self.sizes().equals(other.sizes())) {\n"
+                "    const auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());\n"
+                '    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),\n'
+                '                " doesn\'t match the broadcast shape ", shape);\n'
+                "  }\n"
+            )
+        prelude += "#endif\n"
     if op in ("sum.dim_IntList", "sum.IntList_out"):
         # PyTorch accepts dim 0 and -1 for a scalar and keeps the result
         # scalar even with keepdim. FlagGems takes dim modulo input rank.
@@ -5879,6 +6205,7 @@ def main():
         "#include <c10/util/bit_cast.h>",
         "#include <ATen/DimVector.h>",
         "#include <ATen/native/Padding.h>",
+        "#include <ATen/ops/_cdist_forward_native.h>",
         "#include <ATen/ops/movedim_native.h>",
         "#include <ATen/native/Resize.h>",
         "#include <c10/util/safe_numerics.h>",
@@ -5890,6 +6217,8 @@ def main():
         "#include <c10/util/strides.h>",
         "#include <ATen/ops/empty_strided.h>",
         "#include <ATen/ops/ones.h>",
+        "#include <ATen/ops/cumsum.h>",
+        "#include <ATen/ops/stack.h>",
         "#include <ATen/ops/full.h>",
         "#include <c10/util/bit_cast.h>",
         "#include <ATen/ops/where.h>",

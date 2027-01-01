@@ -34,10 +34,14 @@ def test_shared_views_and_strided_out(stop):
     ptr = base.untyped_storage().data_ptr()
     assert dest.untyped_storage().data_ptr() == ptr
     assert sibling.untyped_storage().data_ptr() == ptr
+    before = base._version
     sibling.add_(2)
+    assert dest._version == sibling._version == base._version > before
     _check_view(dest, expected_after_add[:, 1:stop:2].t())
     source = dest.clone()
+    before = base._version
     assert torch.add(source, 3, out=dest) is dest
+    assert dest._version == sibling._version == base._version > before
     assert dest.untyped_storage().data_ptr() == ptr
     _check_view(sibling, host.t()[1:stop:2])
     _check_view(dest, host[:, 1:stop:2].t())

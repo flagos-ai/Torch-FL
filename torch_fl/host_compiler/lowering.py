@@ -14,10 +14,25 @@
 
 """Shared allocation/copy lowering inside captured FlagGems host programs."""
 
+import functools
 import sys
 
 import flag_gems
 import torch
+
+
+def symbolic_tile_selector(select):
+    """Bypass the FlagGems tile cache for unhashable symbolic dimensions."""
+    if not hasattr(select, "cache_info") or not hasattr(select, "__wrapped__"):
+        return select
+
+    @functools.wraps(select)
+    def choose(max_tile_size, *sizes):
+        if any(isinstance(size, torch.SymInt) for size in sizes):
+            return select.__wrapped__(max_tile_size, *sizes)
+        return select(max_tile_size, *sizes)
+
+    return choose
 
 
 def clone(source, *, memory_format=torch.preserve_format):

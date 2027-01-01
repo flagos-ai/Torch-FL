@@ -33,7 +33,7 @@ def _check_thead_scatter():
 
     after = torch_fl.native_host.enqueue_origins()
     assert after["python"] == before["python"]
-    assert after["native"] > before["native"]
+    assert sum(after["native"].values()) > sum(before["native"].values())
 
 
 @pytest.mark.anyplatform

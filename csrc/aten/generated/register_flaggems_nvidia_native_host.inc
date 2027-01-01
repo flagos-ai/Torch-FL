@@ -23,9 +23,12 @@
   m.impl("geometric_", WrapperGeometricInplace);
   m.impl("i0", WrapperI0);
   m.impl("i0.out", WrapperI0Out);
+  m.impl("index_add", WrapperIndexAdd);
+  m.impl("index_add_", WrapperIndexAddInplace);
   m.impl("log", WrapperLog);
   m.impl("log2", WrapperLog2);
   m.impl("log_normal_", WrapperLogNormalInplace);
+  m.impl("logsumexp", WrapperLogsumexp);
   m.impl("maximum.out", WrapperMaximumOut);
   m.impl("minimum.out", WrapperMinimumOut);
   m.impl("native_dropout_backward", WrapperNativeDropoutBackward);

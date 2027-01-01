@@ -121,6 +121,26 @@ def conf(monkeypatch):
     return module
 
 
+def test_missing_cpp_base_uses_the_compiled_python_slot(conf, monkeypatch, tmp_path):
+    config = tmp_path / "backends.conf"
+    config.write_text("argmax = flaggems_cpp; Half:metax\n")
+    monkeypatch.setattr(conf, "_conf_path", lambda: str(config))
+    conf.as_vendor("metax")
+    conf.kernels("flaggems")
+
+    assert conf.routed_backend("argmax") == "flagos_python"
+    assert conf.routed_backend("argmax", dtype="Float") == "flagos_python"
+    assert conf.route_is_served("argmax")
+    assert not conf.override_is_logged("argmax", "flaggems_cpp")
+
+    conf.kernels("flaggems", "vendor")
+    assert conf.routed_backend("argmax", dtype="Half") == "metax"
+    conf.kernels("flaggems", "flaggems_cpp")
+    assert conf.routed_backend("argmax", dtype="Float") == "flagos"
+    conf.kernels("vendor")
+    assert not conf.route_is_served("argmax")
+
+
 def test_flag_override_is_unserved_when_the_conf_leaves_the_op_none(conf):
     """NVIDIA's ``sum.dim_IntList``: the assertion #555 measured as unsatisfiable."""
     conf.as_vendor("nvidia")

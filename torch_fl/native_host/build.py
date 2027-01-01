@@ -575,6 +575,49 @@ class HostSource(ast.NodeTransformer):
         return ast.copy_location(ast.Assign([node.target], node.value), node)
 
 
+def _bind_transpose_copy(host):
+    """Submit the published transpose through the native specialization cache."""
+    # The raw plan replays only the runtime arguments. KernelEntry needs the
+    # complete signature, including the six constexpr arguments from warmup.
+    ((branch, index, build),) = [
+        (branch, index, stmt)
+        for branch in host.body
+        if isinstance(branch, ast.If)
+        for index, stmt in enumerate(branch.body)
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "build"
+    ]
+    call = build.body[0].value
+    (grid,) = [kw.value for kw in call.keywords if kw.arg == "grid"]
+    call.func = ast.Subscript(call.func.value, grid, ast.Load())
+    call.keywords = [kw for kw in call.keywords if kw.arg != "grid"]
+    branch.body[index : index + 2] = [ast.Expr(call)]
+    # Drop the matching lookup so an earlier plan cannot bypass KernelEntry.
+    (lookup,) = [
+        i
+        for i, stmt in enumerate(host.body)
+        if isinstance(stmt, ast.Assign)
+        and getattr(stmt.targets[0], "id", None) == "plan_key"
+    ]
+    del host.body[lookup : lookup + 2]
+
+
+def _bind_hygon_mul(visible):
+    # On aliasing writes the published host deliberately skips its autotuner.
+    # Resolve the inner heuristic wrapper too, preserving its explicit tile.
+    for name in ("_launch_scalar", "_launch_2d_broadcast"):
+        (assignment,) = [
+            node
+            for node in ast.walk(visible[name])
+            if isinstance(node, ast.Assign)
+            and ast.unparse(node.value) == "kernel.fn.fn"
+        ]
+        assignment.value = ast.Call(
+            ast.Attribute(ast.Name("_runtime", ast.Load()), "_resolve", ast.Load()),
+            [assignment.value],
+            [],
+        )
+
+
 def source_module(module, package, modules=()):
     path = Path(inspect.getsourcefile(module))
     published = path.read_bytes()
@@ -602,6 +645,30 @@ def source_module(module, package, modules=()):
     visible = {
         node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
     }
+    if (
+        path.parts[-3:] == ("_kunlunxin", "utils", "tle_copy.py")
+        and digest == "1ef1ecba084988e39189483dae74bcab268c8a7224652adae39e6d999fcaa45e"
+    ):
+        _bind_transpose_copy(visible["tle_copy"])
+    if path.parts[-3:] == ("_hygon", "ops", "mul.py"):
+        from torch_fl.native_host.backends.hygon import _MUL_SOURCE
+
+        if digest == _MUL_SOURCE:
+            _bind_hygon_mul(visible)
+    if (
+        module.__name__ == "flag_gems.ops.nllloss"
+        and digest == "7c2fee61175ce8b257b9ade283f4a6d008132c1faf4d1cf955402da735b9cb0e"
+    ):
+        # The published backward plan caches compiled[grid] in _CODE. Calling
+        # that Python launcher on a hit bypasses the native specialization
+        # cache. Keep the original argument tuple and kernel call on every run.
+        (scope,) = [
+            node
+            for node in ast.walk(visible["make_nll_plan"])
+            if isinstance(node, ast.With)
+        ]
+        _, _, arguments, branch = scope.body[-4:]
+        scope.body[-4:] = [arguments, ast.Expr(branch.body[0].value)]
     if (
         path.parts[-3:] == ("_mthreads", "ops", "bmm.py")
         and digest == "e68e99d9a16cb534dab59d399da0609168e47b39196963e52431adacd7c2794f"
@@ -806,7 +873,7 @@ def collect_modules(functions):
         # The published registrar loads this backend from a short import root.
         prefixes += ("_kunlunxin.",)
     if flag_gems.runtime.device.vendor_name == "hygon":
-        prefixes += ("_hygon.ops.bmm.",)
+        prefixes += ("_hygon.ops.bmm.", "_hygon.ops.scatter")
     prefixes += tuple(
         {
             fn.__module__.split(".")[0] + ".utils"
@@ -823,10 +890,15 @@ def collect_modules(functions):
             continue
         modules[module.__name__] = module
         for value in vars(module).values():
-            # BMM imports sibling launchers as modules, not just functions.
-            if isinstance(value, types.ModuleType) and value.__name__.removeprefix(
-                "flag_gems.runtime.backend."
-            ) in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}:
+            # Hygon BMM and T-Head cat call through module aliases.
+            if isinstance(value, types.ModuleType) and (
+                value.__name__.removeprefix("flag_gems.runtime.backend.")
+                in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+                or (
+                    flag_gems.runtime.device.vendor_name == "thead"
+                    and value.__name__ == "flag_gems.ops.cat"
+                )
+            ):
                 pending.append(value)
                 continue
             if type(value).__name__ == "PointwiseDynamicFunction":
@@ -919,9 +991,31 @@ def stage_nonzero_modules(provider, namespace, package):
     return modules, ranks
 
 
-def stage_rank_modules(provider, namespace, package, family):
+def _index_put_source(provider, sample):
+    # IndexPutFunction specializes on the number and broadcast rank of the
+    # indices as well as the input rank. Keep each input rank in one module.
+    owner = provider.IndexPutFunction()
+    sources = {}
+    for count in range(1, sample.ndim + 1):
+        for index_rank in range(1, 9):
+            indices = [types.SimpleNamespace(ndim=index_rank)] * count
+            inputs = (sample, indices, None)
+            key = owner.arg_key(*inputs)
+            if not key.isidentifier() or key in sources:
+                raise ValueError(f"invalid index_put specialization: {key}")
+            sources[key] = provider.generate_code(
+                inputs,
+                f"_index_put_wrapper_{key}",
+                f"_index_put_jit_{key}",
+                provider.IndentedBuffer(),
+            ).getvalue()
+    return "\n".join(sources.values())
+
+
+def stage_rank_modules(provider, namespace, package, family, *, stem_family=None):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
+    stem_family = stem_family or family
     sample_index = {
         "pad": 0,
         "index_copy": 2,
@@ -929,21 +1023,24 @@ def stage_rank_modules(provider, namespace, package, family):
         "scatter": 1,
         "scatter_add": 1,
         "gather": 0,
-    }[family]
+    }
     for rank in range(1, 9):
-        stem = f"_flaggems_{family}_rank_{rank}"
+        stem = f"_flaggems_{stem_family}_rank_{rank}"
         path = package / f"{stem}.py"
         sample = types.SimpleNamespace(shape=(1,) * rank, ndim=rank)
-        inputs = (None,) * sample_index + (sample,)
-        wrappers = (f"_{family}_wrapper",)
-        if family == "pad":
-            wrappers += ("_pad_wrapper_out",)
-        source = provider.generate_code(
-            inputs,
-            *wrappers,
-            f"_{family}_jit_rank_{rank}",
-            provider.IndentedBuffer(),
-        ).getvalue()
+        if family == "index_put":
+            source = _index_put_source(provider, sample)
+        else:
+            inputs = (None,) * sample_index[family] + (sample,)
+            wrappers = (f"_{family}_wrapper",)
+            if family == "pad":
+                wrappers += ("_pad_wrapper_out",)
+            source = provider.generate_code(
+                inputs,
+                *wrappers,
+                f"_{stem_family}_jit_rank_{rank}",
+                provider.IndentedBuffer(),
+            ).getvalue()
         module = load_generated_rank_module(namespace, path, source)
         modules[module.__name__] = module
         ranks[str(rank)] = module.__name__
@@ -995,6 +1092,22 @@ def closure_source(function, provider, attribute):
     return "\n".join(header + factory + binder) + "\n"
 
 
+def _full_build_ops(flag_gems, vendor):
+    names = {
+        function.__name__
+        for _, function, *_ in flag_gems._FULL_CONFIG
+        if isinstance(function, types.FunctionType)
+        and hasattr(flag_gems, function.__name__)
+    }
+    if vendor == "hygon":
+        # Include exports absent from the registry and the scalar_tensor
+        # alias, whose registered function is named run in the HCU wheel.
+        names.update(
+            {"batch_norm", "poisson", "scalar_tensor", "scaled_dot_product_attention"}
+        )
+    return sorted(names)
+
+
 def stage_python_hosts(
     source_root, source_dir, package, namespace, manifest, seed_functions=None
 ):
@@ -1023,30 +1136,18 @@ def stage_python_hosts(
     root = Path(__file__).resolve().parent
     full_build = seed_functions is None
     if full_build:
-        seed_functions = sorted(
-            {
-                function.__name__
-                for _, function, *_ in flag_gems._FULL_CONFIG
-                if isinstance(function, types.FunctionType)
-                and hasattr(flag_gems, function.__name__)
-            }
-        )
+        seed_functions = _full_build_ops(flag_gems, vendor)
     if vendor == "nvidia":
         # The rank-three loss providers back generated ATen out adapters.
         # FlagGems exports them without including them in _FULL_CONFIG.
         seed_functions = sorted(
             set(seed_functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
         )
-    elif full_build and vendor == "hygon":
-        # These Hygon routes use public exports outside _FULL_CONFIG.
-        seed_functions = sorted(
-            {*seed_functions, "batch_norm", "poisson", "scaled_dot_product_attention"}
-        )
     # The Hygon and Cambricon in-place kernels derive destination offsets
     # from physical source strides. Hygon also uses aminmax.out for bounds.
     # Compile the wheel's stride-aware common hosts for these paths (#895).
     providers = {}
-    if vendor == "kunlunxin" and "erfinv_" in seed_functions:
+    if vendor in ("kunlunxin", "metax") and "erfinv_" in seed_functions:
         # Match the generic provider selected by the eager wrapper (#1141).
         providers["erfinv_"] = importlib.import_module("flag_gems.ops.erfinv_").erfinv_
     # Kunlunxin also needs the common rank-specialized path for gapped views.
@@ -1101,7 +1202,15 @@ def stage_python_hosts(
             ]
             compatibility_functions.append(exponential.exp_double)
         if full_build and vendor == "hygon":
+            from flag_gems.runtime.backend._hygon.ops._flash_attention_forward import (
+                run as flash_forward,
+            )
+
             from torch_fl.compat.flaggems import hygon_addmm, hygon_rng
+
+            # The FP32 SDPA adapter calls this module directly. It is not a
+            # package-level FlagGems operator in the registration table.
+            compatibility_functions.append(flash_forward)
 
             for provider, entries in (
                 (hygon_rng, hygon_rng.__all__),
@@ -1125,16 +1234,27 @@ def stage_python_hosts(
     )
     if vendor == "metax":
         ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
-    if vendor in ("cambricon", "hygon", "iluvatar", "kunlunxin", "metax", "thead"):
+    if vendor in (
+        "cambricon",
+        "hygon",
+        "iluvatar",
+        "kunlunxin",
+        "metax",
+        "nvidia",
+        "thead",
+    ):
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
         )
-    if vendor == "thead":
+    if vendor == "nvidia":
         ranked_providers += (
-            ("gather", "flag_gems.ops.gather", "gather_ranks"),
-            ("scatter", "flag_gems.ops.scatter", "scatter_ranks"),
+            ("index_put", "flag_gems.ops.index_put", "index_put_ranks"),
         )
+    if vendor == "thead":
+        ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
     if vendor in ("hygon", "thead"):
+        ranked_providers += (("scatter", "flag_gems.ops.scatter", "scatter_ranks"),)
+    if vendor in ("hygon", "nvidia", "thead"):
         ranked_providers += (
             ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),
         )
@@ -1150,6 +1270,23 @@ def stage_python_hosts(
                 modules[name], namespace, package, family
             )
             modules.update(generated)
+    if vendor == "hygon":
+        # The vendor imports constants from the generic scatter module but
+        # publishes its own ScatterFunction and device kernel generator.
+        for name in (
+            "_hygon.ops.scatter",
+            "flag_gems.runtime.backend._hygon.ops.scatter",
+        ):
+            if name in modules:
+                generated, manifest["hygon_scatter_ranks"] = stage_rank_modules(
+                    modules[name],
+                    namespace,
+                    package,
+                    "scatter",
+                    stem_family="hygon_scatter",
+                )
+                modules.update(generated)
+                break
     if vendor == "metax" and "index" in seed_functions:
         provider_name = flag_gems.index.__module__
         if provider_name in modules:

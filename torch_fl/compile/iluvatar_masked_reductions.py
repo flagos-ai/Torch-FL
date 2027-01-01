@@ -144,7 +144,8 @@ def wrap_reduction(orig, kind: str):
         moved = inp.permute(perm).contiguous()
         axis = [-1] if sequence else -1
         if kind == "softmax":
-            return orig(moved, axis, *args, **kwargs).permute(inverse)
+            # ATen returns a dense result in the original dimension order.
+            return orig(moved, axis, *args, **kwargs).permute(inverse).contiguous()
 
         # keepdim may arrive positionally (sum_dim, logsumexp) or by keyword
         # (std); force it off for the inner call, re-apply it in the reshape.
@@ -160,6 +161,9 @@ def wrap_reduction(orig, kind: str):
             out = orig(moved, axis, False, *args, **kwargs)
         return _restore_reduced(out, inp, d, keepdim)
 
+    # Native Host compiles the published function behind this closure and
+    # rebinds orig when it constructs the compiled wrapper.
+    patched.__wrapped__ = orig
     return patched
 
 

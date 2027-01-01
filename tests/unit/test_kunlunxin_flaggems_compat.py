@@ -214,6 +214,32 @@ def test_only_the_kunlunxin_addmm_launch_is_opaque(monkeypatch):
     assert not getattr(Entry.run, "_torchdynamo_disable", False)
 
 
+def test_cuda_shim_reports_only_visible_kunlunxin_devices(monkeypatch):
+    """FlagGems checks availability before querying capability at import time."""
+    devices = []
+    flagos = SimpleNamespace(
+        Event=object,
+        Stream=object,
+        is_available=lambda: bool(devices),
+        device_count=lambda: len(devices),
+        current_device=lambda: 0 if devices else -1,
+        get_device_properties=Mock(side_effect=devices.__getitem__),
+    )
+    cuda = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, flagos=flagos))
+    runpy.run_path(str(COMPAT))["install_klx_cuda_shim"]()
+
+    assert cuda.device_count() == 0
+    assert not cuda.is_available()
+    flagos.get_device_properties.assert_not_called()
+
+    devices.append(SimpleNamespace(major=8, minor=1))
+    assert cuda.device_count() == 1
+    assert cuda.is_available()
+    assert cuda.get_device_capability() == (8, 1)
+    flagos.get_device_properties.assert_called_once_with(0)
+
+
 def test_the_shim_forwards_only_the_entry_points_flaggems_calls():
     """A narrow shim: the ones FlagGems reaches for, and no generators.
 

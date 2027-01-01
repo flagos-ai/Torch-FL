@@ -29,6 +29,7 @@ except OSError:
 
 
 _ACL_EVENT_SYNC = 1
+_ACL_EVENT_TIME_LINE = 8
 _ACL_STREAM_STATUS_COMPLETE = 0
 _ACL_EVENT_RECORDED_STATUS_COMPLETE = 1
 _ACL_EVENT_WAIT_STATUS_COMPLETE = 0
@@ -47,8 +48,15 @@ def _configure_acl() -> None:
     _acl.aclrtSynchronizeStream.restype = ctypes.c_int
     _acl.aclrtStreamQuery.argtypes = [void_p, int_p]
     _acl.aclrtStreamQuery.restype = ctypes.c_int
-    _acl.aclrtCreateEventWithFlag.argtypes = [ctypes.POINTER(void_p), ctypes.c_uint]
-    _acl.aclrtCreateEventWithFlag.restype = ctypes.c_int
+    # Extended events retain the record observed by each queued stream wait.
+    create_event = getattr(_acl, "aclrtCreateEventExWithFlag", None)
+    timing_flags = _ACL_EVENT_SYNC | _ACL_EVENT_TIME_LINE
+    if create_event is None:
+        create_event = _acl.aclrtCreateEventWithFlag
+        timing_flags = 0
+    create_event.argtypes = [ctypes.POINTER(void_p), ctypes.c_uint]
+    create_event.restype = ctypes.c_int
+    _acl._flagos_create_event = create_event, timing_flags
     _acl.aclrtDestroyEvent.argtypes = [void_p]
     _acl.aclrtDestroyEvent.restype = ctypes.c_int
     _acl.aclrtRecordEvent.argtypes = [void_p, void_p]
@@ -151,11 +159,9 @@ class AclEvent:
             raise RuntimeError("libascendcl.so not found. ACL runtime is required")
         self.enable_timing = bool(enable_timing)
         self._handle = ctypes.c_void_p()
-        flags = 0 if self.enable_timing else _ACL_EVENT_SYNC
-        _check(
-            _acl.aclrtCreateEventWithFlag(ctypes.byref(self._handle), flags),
-            "aclrtCreateEventWithFlag",
-        )
+        create, timing_flags = _acl._flagos_create_event
+        flags = timing_flags if self.enable_timing else _ACL_EVENT_SYNC
+        _check(create(ctypes.byref(self._handle), flags), create.__name__)
 
     def __del__(self):
         handle = getattr(self, "_handle", None)

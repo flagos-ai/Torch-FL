@@ -3,8 +3,11 @@
 
 """HCU launch mechanics for the published DTK FlagTree backend."""
 
+from functools import cache
+import hashlib
 import os
 from pathlib import Path
+import sys
 
 from ..backend import BackendConfig, BackendInterface, BuildOptions
 
@@ -29,7 +32,67 @@ def _substitute(source, marker, value):
     return source.replace(marker, value, 1)
 
 
+_MUL_SOURCE = "a73a1bb824952e3b3e190eaf77939b7d2c02ccdd527292d3315c88d48653a5c7"
+_LAYER_NORM_SOURCE = "72d87419e1bef2eba6b7d2c28adccb66140b4c5e0d508a60877711d0a73855ba"
+
+
+@cache
+def _published_mul_pruner(prune):
+    module = sys.modules.get(getattr(prune, "__module__", ""))
+    code = getattr(prune, "__code__", None)
+    return (
+        code is not None
+        and code.co_name == "_prune_mul_configs"
+        and getattr(module, "_prune_mul_configs", None) is prune
+        and Path(code.co_filename).resolve() == Path(module.__file__).resolve()
+        and hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+        == _MUL_SOURCE
+    )
+
+
+def _mul_config(wrapper, args, options):
+    # The HCU pruner restricts FP32 by size and strides. For BF16 the same
+    # tuners can retain a different set, including the generic 1024-tile row.
+    prune = getattr(wrapper, "early_config_prune", None)
+    if prune is None or not _published_mul_pruner(prune):
+        return None
+    named = dict(zip(wrapper.arg_names, args))
+    candidates = prune(wrapper.configs, named, **options)
+    return min(
+        (c for c in candidates if c.pre_hook is None and "BLOCK_SIZE" in c.kwargs),
+        key=lambda c: (
+            abs(c.kwargs["BLOCK_SIZE"] - 1024),
+            abs(c.num_warps - 4),
+            abs(c.num_stages - 3),
+        ),
+        default=None,
+    )
+
+
 class Backend(BackendInterface):
+    eager_kernel_configs = {
+        ("mul_scalar_kernel", _MUL_SOURCE): _mul_config,
+        ("mul_broadcast_2d_kernel", _MUL_SOURCE): _mul_config,
+        (
+            "mul_generic_nd_kernel",
+            "2fc7898f4c282aa18e438a36ff0bf69a4781b7d7335f7b0f63f7274b1b9f1bf3",
+        ): dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3, num_ctas=1),
+        ("layer_norm_persistent_kernel", _LAYER_NORM_SOURCE): dict(
+            num_warps=4, num_stages=2, num_ctas=1
+        ),
+        ("layer_norm_persistent_kernel_multiline", _LAYER_NORM_SOURCE): dict(
+            num_warps=4, num_stages=2, num_ctas=1
+        ),
+        (
+            "mean_dim_kernel",
+            "56072a75ec78b01ba81a0fc6851000ea7e8605454b8825b276f58e3a2547cd0c",
+        ): dict(BLOCK_M=4, BLOCK_N=1024, num_warps=4, num_stages=2, num_ctas=1),
+        (
+            "log_softmax_backward_kernel",
+            "246042ef7028ba07aa6535d752a3a98a4308cf09a7c2e27baf666b113b3388f7",
+        ): dict(BLOCK_M=16, BLOCK_N=512, num_warps=8, num_stages=2, num_ctas=1),
+    }
+
     config = BackendConfig(
         vendor="hygon",
         compiler_backend="hip",

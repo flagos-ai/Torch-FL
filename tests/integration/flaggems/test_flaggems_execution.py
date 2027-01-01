@@ -59,6 +59,8 @@ _EXECUTION_CASES = {
     "gelu": (lambda: (torch.randn(64, 64),), lambda x: torch.nn.functional.gelu(x)),
     "amax": (lambda: (torch.randn(64, 64),), lambda x: torch.amax(x, 1)),
     "amin": (lambda: (torch.randn(64, 64),), lambda x: torch.amin(x, 1)),
+    "argmax": (lambda: (torch.randn(64, 64),), lambda x: torch.argmax(x, 1)),
+    "argmin": (lambda: (torch.randn(64, 64),), lambda x: torch.argmin(x, 1)),
     "sum.dim_IntList": (
         lambda: (torch.randn(64, 64),),
         lambda x: torch.sum(x, 1),
@@ -107,6 +109,10 @@ def test_operator_result_matches_the_cpu_reference(tag: str):
     expected = run(*host)
     actual = run(*on_device)
     assert actual.device.type == "flagos", f"{tag} returned a {actual.device} tensor"
+    if tag in {"argmax", "argmin"}:
+        # Preserve the index dtype and compare every position exactly.
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        return
     tol = 1e-3 if tag in _LOOSE_TOLERANCE else 1e-4
     got = actual.float().cpu()
     want = expected.float()

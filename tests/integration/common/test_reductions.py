@@ -32,6 +32,15 @@ OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
 
 @pytest.mark.anyplatform
+def test_mean_all_axes_promotes_strided_input():
+    host = torch.arange(24, dtype=torch.float16).view(2, 3, 4)
+    options = dict(dim=None, keepdim=True, dtype=torch.float32)
+    result = host.to(DEVICE).transpose(0, 1).mean(**options)
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), host.transpose(0, 1).mean(**options))
+
+
+@pytest.mark.anyplatform
 def test_softmax_preserves_double_precision():
     x = torch.linspace(-3, 3, 17, dtype=torch.float64)
     grid = torch.linspace(-40, 40, 3 * 513, dtype=torch.float64).reshape(3, 513)
@@ -455,6 +464,30 @@ def test_softmax_values_and_gradients_on_strided_views(dim, dtype, rtol, atol):
 
 
 @pytest.mark.anyplatform
+def test_all_detects_a_single_false_in_a_row():
+    mask = torch.ones((1, 2, 64, 64), dtype=torch.bool)
+    mask[:, :, 0, 0] = False
+    mask[:, :, 1, -1] = False
+    mask[:, :, 2, :] = False
+    device = mask.to(DEVICE)
+    for keepdim in (False, True):
+        actual = device.all(dim=-1, keepdim=keepdim)
+        assert actual.device == device.device
+        torch.testing.assert_close(actual.cpu(), mask.all(dim=-1, keepdim=keepdim))
+
+
+@pytest.mark.anyplatform
+def test_amin_integer_minimum_in_last_partial_block():
+    data = torch.full((2, 4097), 2**60 + 7, dtype=torch.int64)
+    data[0, -1] = 2**60 + 1
+    data[1, 0] = -(2**60) + 3
+    value = data.to(DEVICE)
+    result = value.amin(dim=-1)
+    assert result.device == value.device
+    torch.testing.assert_close(result.cpu(), data.amin(dim=-1), rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.bool, torch.float32])
 def test_amin_preserves_dtype_across_reduction_axes(dtype):
     storage = torch.arange(1, 25, dtype=torch.int64).reshape(2, 3, 4)
@@ -475,37 +508,39 @@ def test_amin_preserves_dtype_across_reduction_axes(dtype):
 
 
 @pytest.mark.anyplatform
-def test_amin_scalar_and_empty_output():
+@pytest.mark.parametrize("reduction", [torch.amin, torch.amax])
+def test_extrema_scalar_and_empty_output(reduction):
     scalar = torch.tensor(2**60 + 1, dtype=torch.int64)
     data = scalar.to(DEVICE)
     for dim in ((), (0,), (-1,)):
-        expected = torch.amin(scalar, dim=dim, keepdim=True)
-        actual = torch.amin(data, dim=dim, keepdim=True)
+        expected = reduction(scalar, dim=dim, keepdim=True)
+        actual = reduction(data, dim=dim, keepdim=True)
         assert actual.device == DEVICE
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
     empty = torch.empty((0, 3), dtype=torch.int32)
-    expected = torch.amin(empty, dim=1, keepdim=True)
-    actual = torch.amin(empty.to(DEVICE), dim=1, keepdim=True)
+    expected = reduction(empty, dim=1, keepdim=True)
+    actual = reduction(empty.to(DEVICE), dim=1, keepdim=True)
     assert actual.device == DEVICE
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
-def test_amin_rejects_invalid_reductions():
+@pytest.mark.parametrize("reduction", [torch.amin, torch.amax])
+def test_extrema_rejects_invalid_reductions(reduction):
     for device in (torch.device("cpu"), DEVICE):
         empty = torch.empty((0, 3), device=device, dtype=torch.int32)
         values = torch.arange(6, dtype=torch.int32).reshape(2, 3).to(device)
         with pytest.raises(IndexError, match="reduction dim 0 to have non-zero size"):
-            torch.amin(empty, dim=0)
+            reduction(empty, dim=0)
         with pytest.raises(
             RuntimeError, match="Expected reduction dim to be specified"
         ):
-            torch.amin(empty)
+            reduction(empty)
         with pytest.raises(RuntimeError, match="dim 1 appears multiple times"):
-            torch.amin(values, dim=(1, -1))
+            reduction(values, dim=(1, -1))
         with pytest.raises(IndexError, match="Dimension out of range"):
-            torch.amin(values, dim=2)
+            reduction(values, dim=2)
 
 
 @pytest.mark.anyplatform
