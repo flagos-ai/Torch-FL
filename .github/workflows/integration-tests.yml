@@ -396,7 +396,7 @@ jobs:
       - name: Receive the T-Head Native Host compiler snapshot
         id: thead-native-host-download
         if: steps.thead-native-host-seed.outputs.compiler_run != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 2
         continue-on-error: true
         with:
@@ -458,7 +458,7 @@ jobs:
       - name: Restore Hygon Native Host cache
         id: hygon-cache-restore
         if: steps.hygon-cache.outcome == 'success' && steps.hygon-cache.outputs.restore_run != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -483,7 +483,7 @@ jobs:
           ${{ !cancelled() && steps.hygon-cache.outcome == 'success' &&
               steps.hygon-cache.outputs.fallback_run != '' &&
               steps.hygon-cache-verify.outcome != 'success' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -673,7 +673,7 @@ jobs:
 
       - name: Restore T-Head profiler cache
         if: steps.thead-profiler-cache.outputs.restore_run != '' || steps.thead-profiler-seed.outputs.restore_run != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -684,7 +684,7 @@ jobs:
 
       - name: Restore T-Head profiler kernels built on CPU
         if: steps.thead-profiler-seed.outputs.compiler_run != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         timeout-minutes: 1
         with:
@@ -1025,18 +1025,18 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - name: Download execution plan
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.execution_plan_artifact || 'missing-required-execution-plan' }}
           path: execution-plan
       - name: Download pytest data
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: pytest-${{ inputs.platform }}-${{ needs.integration-tests.outputs.run_attempt || github.run_attempt }}
           path: raw/pytest
       - name: Download coverage data
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: coverage-${{ inputs.platform }}-${{ needs.integration-tests.outputs.run_attempt || github.run_attempt }}
