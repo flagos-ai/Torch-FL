@@ -206,7 +206,7 @@ jobs:
       # A cold miss may save later; a failed matched transfer must not upload.
       - name: Look up pip downloads
         id: pip-cache-lookup
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         continue-on-error: true
         timeout-minutes: 1
         with:
@@ -228,7 +228,7 @@ jobs:
       - name: Restore pip downloads
         id: pip-cache
         if: ${{ steps.pip-cache-lookup.outcome == 'success' && steps.pip-cache-lookup.outputs.cache-matched-key != '' }}
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         continue-on-error: true
         timeout-minutes: 10
         env:
@@ -401,7 +401,7 @@ jobs:
       # same 10 GB repository budget.
       - name: Save pip downloads
         if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.pip-cache-lookup.outcome == 'success' && steps.pip-cache-lookup.outputs.cache-primary-key != '' && steps.pip-cache-lookup.outputs.cache-hit != 'true' && (steps.pip-cache-lookup.outputs.cache-matched-key == '' || (steps.pip-cache.outcome == 'success' && steps.pip-cache.outputs.cache-matched-key != '')) }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         continue-on-error: true
         timeout-minutes: 3
         with:
