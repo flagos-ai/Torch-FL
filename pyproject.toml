@@ -35,7 +35,7 @@ readme = "README.md"
 # failing later inside the extension.
 license = {text = "Apache-2.0"}
 authors = [
-    {name = "FlagGems Team"}
+    { name = "The FlagOS contributors" },
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
