@@ -404,8 +404,37 @@ def test_hygon_mul_respects_shape_pruning_and_hooks(
     assert kernel.autotuner_config(tuner, (17,), fp32) is small
     assert kernel.autotuner_config(tuner, (2048,), fp32) is None
     assert kernel.autotuner_config(tuner, (17,), {"dtype": "bfloat16"}) is large
+    expanded = types.SimpleNamespace(
+        pre_hook=None, kwargs={"BLOCK_SIZE": 256}, num_warps=2, num_stages=1
+    )
+
+    def runtime_candidates(bound, op, options):
+        assert op == "mul"
+        assert bound.nargs["n_elements"] in (17, 2048)
+        candidates = bound.early_config_prune([expanded], bound.nargs, **options)
+        if not candidates:
+            raise RuntimeError("No legal configs")
+        return candidates
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.flagtune.inference",
+        types.SimpleNamespace(
+            cost_model=types.SimpleNamespace(runtime_candidates=runtime_candidates)
+        ),
+    )
+    tuner._flagtune_op_name = "mul"
+    tuner.nargs = None
     tuner._flagtune_mode = mode.COST_MODEL
+    assert kernel.autotuner_config(tuner, (17,), fp32) is expanded
+    assert kernel.autotuner_config(tuner, (2048,), fp32) is None
+    assert tuner.nargs is None
+    expanded.pre_hook = lambda _: None
     assert kernel.autotuner_config(tuner, (17,), fp32) is None
+    expanded.pre_hook = None
+    tuner.early_config_prune = lambda *args, **kwargs: [expanded]
+    assert kernel.autotuner_config(tuner, (17,), fp32) is None
+    tuner.early_config_prune = prune
     tuner._flagtune_mode = mode.DEFAULT
     small.pre_hook = lambda _: None
     assert kernel.autotuner_config(tuner, (17,), fp32) is None

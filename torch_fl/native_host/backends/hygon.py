@@ -3,6 +3,7 @@
 
 """HCU launch mechanics for the published DTK FlagTree backend."""
 
+from copy import copy
 from functools import cache
 import hashlib
 import os
@@ -50,14 +51,23 @@ def _published_mul_pruner(prune):
     )
 
 
-def _mul_config(wrapper, args, options):
+def _mul_config(wrapper, args, options, *, cost_model=None):
     # The HCU pruner restricts FP32 by size and strides. For BF16 the same
     # tuners can retain a different set, including the generic 1024-tile row.
     prune = getattr(wrapper, "early_config_prune", None)
     if prune is None or not _published_mul_pruner(prune):
         return None
     named = dict(zip(wrapper.arg_names, args))
-    candidates = prune(wrapper.configs, named, **options)
+    if cost_model is None:
+        candidates = prune(wrapper.configs, named, **options)
+    else:
+        # Native warmup bypasses Autotuner.run, which normally binds nargs.
+        # Let FlagTune prune the expanded domain once, with this call's shape.
+        tuner = copy(wrapper)
+        tuner.nargs = named
+        candidates = cost_model.runtime_candidates(
+            tuner, tuner._flagtune_op_name, options
+        )
     return min(
         (c for c in candidates if c.pre_hook is None and "BLOCK_SIZE" in c.kwargs),
         key=lambda c: (
