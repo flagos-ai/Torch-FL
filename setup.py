@@ -1270,7 +1270,7 @@ def _get_setup_kwargs():
         name="torch_fl",
         version=version,
         description="FlagGems operators as a custom PyTorch device (flagos)",
-        author="FlagGems Team",
+        author="The FlagOS contributors",
         packages=find_packages(
             include=["torch_fl*", "accelerator*", "csrc.runtime.accelerator*"]
         ),
