@@ -546,7 +546,11 @@ class Hosts:
         elif isinstance(value, dict):
             found = {}
             self.objects[id(value)] = found
-            found.update((k, self.resolve(v)) for k, v in value.items())
+            # MetaX indexes split-K launchers by the selected kernel object.
+            for key, item in value.items():
+                if isinstance(key, triton.KernelInterface):
+                    key = self.resolve(key)
+                found[key] = self.resolve(item)
         elif isinstance(value, (list, tuple)):
             found = type(value)(self.resolve(v) for v in value)
         elif isinstance(value, triton.KernelInterface):

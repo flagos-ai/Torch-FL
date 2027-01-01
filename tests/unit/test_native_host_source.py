@@ -895,6 +895,48 @@ def heuristics_for_tile_size(max_tile_size, *sizes):
     assert heuristic.cache_info().hits == 1
 
 
+def test_metax_cached_mm_selector_uses_bound_kernels(source_module, monkeypatch):
+    original = source_module(
+        """
+from functools import lru_cache
+class Kernel:
+    pass
+_simt_row_kernel = Kernel()
+mm_kernel = Kernel()
+@lru_cache(maxsize=4096)
+def _dispatch_mm(rows):
+    return (_simt_row_kernel if rows == 1 else mm_kernel), 1, False
+""",
+        "_metax.ops.mm",
+    )
+    source, record = build.source_module(original, "fg_aot")
+    assert "_dispatch_mm" in record["functions"]
+    generated = {}
+    exec(source, generated)
+    spec = importlib.util.spec_from_file_location(
+        "host_loader", SOURCE.with_name("load.py")
+    )
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    row, gemm, partial = object(), object(), object()
+    hosts.objects = {id(original._simt_row_kernel): row, id(original.mm_kernel): gemm}
+    generated["_bind"](lambda value: hosts.objects.get(id(value), value))
+    select = generated["_dispatch_mm"]
+    assert select(1)[0] is row
+    assert select(8)[0] is gemm
+    assert select(1)[0] is row
+    assert select.cache_info().hits == 1
+    monkeypatch.setitem(
+        sys.modules, "triton", types.SimpleNamespace(KernelInterface=original.Kernel)
+    )
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(torch_device_fn=None)
+    )
+    hosts.objects[id(partial)] = gemm
+    assert hosts.resolve({original._simt_row_kernel: partial})[row] is gemm
+
+
 def test_native_host_cython_argument_and_tuple_choices(source_module):
     original = source_module("""
 def _empty(size_t):
