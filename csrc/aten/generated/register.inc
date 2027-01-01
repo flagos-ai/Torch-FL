@@ -2819,6 +2819,12 @@ at::Tensor & WrapperDistOut(const at::Tensor & self, const at::Tensor & other, c
   return at::native::flagos::dist_out_dispatcher(self, other, p, out);
 }
 at::Tensor WrapperDivScalar(const at::Tensor & self, const at::Scalar & other) {
+#if defined(USE_ASCEND) || defined(USE_GCU)
+  if (c10::isIntegralType(at::result_type(self, other), true)) {
+    const auto dtype = c10::get_default_dtype_as_scalartype();
+    return at::native::flagos::div_scalar_dispatcher(self.to(dtype), other);
+  }
+#endif
   return at::native::flagos::div_scalar_dispatcher(self, other);
 }
 at::Tensor WrapperDivScalarMode(const at::Tensor & self, const at::Scalar & other, ::std::optional<c10::string_view> rounding_mode) {
@@ -2831,6 +2837,12 @@ at::Tensor & WrapperDivScalarOut(const at::Tensor & self, const at::Scalar & oth
   return at::native::flagos::div_scalar_out_dispatcher(self, other, out);
 }
 at::Tensor WrapperDivTensor(const at::Tensor & self, const at::Tensor & other) {
+#if defined(USE_ASCEND) || defined(USE_GCU)
+  if (c10::isIntegralType(at::result_type(self, other), true)) {
+    const auto dtype = c10::get_default_dtype_as_scalartype();
+    return at::native::flagos::div_tensor_dispatcher(self.to(dtype), other.is_cpu() ? other : other.to(dtype));
+  }
+#endif
   return at::native::flagos::div_tensor_dispatcher(self, other);
 }
 at::Tensor WrapperDivTensorMode(const at::Tensor & self, const at::Tensor & other, ::std::optional<c10::string_view> rounding_mode) {
@@ -3483,16 +3495,31 @@ at::Tensor WrapperIndexTensor(const at::Tensor & self, const c10::List<::std::op
   return at::native::flagos::index_tensor_dispatcher(self, indices);
 }
 at::Tensor WrapperIndexAdd(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  at::native::flagos::CheckIndexTensorInRange(self, dim, index);
-  return at::native::flagos::index_add_dispatcher(self, dim, index, source, alpha);
+#if defined(USE_DCU) || defined(USE_MACA)
+  const auto checked_index = index.contiguous();
+#else
+  const auto& checked_index = index;
+#endif
+  at::native::flagos::CheckIndexTensorInRange(self, dim, checked_index, /*allow_negative=*/false);
+  return at::native::flagos::index_add_dispatcher(self, dim, checked_index, source, alpha);
 }
 at::Tensor & WrapperIndexAddOut(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha, at::Tensor & out) {
-  at::native::flagos::CheckIndexTensorInRange(self, dim, index);
-  return at::native::flagos::index_add_out_dispatcher(self, dim, index, source, alpha, out);
+#if defined(USE_DCU) || defined(USE_MACA)
+  const auto checked_index = index.contiguous();
+#else
+  const auto& checked_index = index;
+#endif
+  at::native::flagos::CheckIndexTensorInRange(self, dim, checked_index, /*allow_negative=*/false);
+  return at::native::flagos::index_add_out_dispatcher(self, dim, checked_index, source, alpha, out);
 }
 at::Tensor & WrapperIndexAddInplace(at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  at::native::flagos::CheckIndexTensorInRange(self, dim, index);
-  return at::native::flagos::index_add_inplace_dispatcher(self, dim, index, source, alpha);
+#if defined(USE_DCU) || defined(USE_MACA)
+  const auto checked_index = index.contiguous();
+#else
+  const auto& checked_index = index;
+#endif
+  at::native::flagos::CheckIndexTensorInRange(self, dim, checked_index, /*allow_negative=*/false);
+  return at::native::flagos::index_add_inplace_dispatcher(self, dim, checked_index, source, alpha);
 }
 at::Tensor WrapperIndexCopy(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source) {
   at::native::flagos::CheckIndexTensorInRange(self, dim, index);
@@ -5970,6 +5997,13 @@ at::Tensor WrapperSumDimIntlist(const at::Tensor & self, at::OptionalIntArrayRef
     auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);
     return result;
   }
+#if defined(FLAGOS_ACCEL_ILUVATAR) && defined(FLAGOS_FLAGGEMS_PYTHON)
+  if (self.scalar_type() == at::kInt && dtype.value_or(at::kLong) == at::kLong) {
+    auto wide = at::empty(self.sizes(), self.options().dtype(at::kLong));
+    if (self.numel()) at::native::flagos::CopyInplaceSourceHost(wide, self, false);
+    return at::native::flagos::sum_dim_intlist_dispatcher(wide, dim, keepdim, at::kLong);
+  }
+#endif
   return at::native::flagos::sum_dim_intlist_dispatcher(self, dim, keepdim, dtype);
 }
 at::Tensor & WrapperSumOut(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {

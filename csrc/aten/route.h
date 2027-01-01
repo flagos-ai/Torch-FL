@@ -34,13 +34,14 @@ enum class Backend {
   kCambricon,      // conf key: cambricon
   kTileOps,
   kApple,          // Apple Metal / MPSGraph (conf key: apple)
-  // D-Robotics RDK BPU. The kernels submit compiled operator artifacts from
-  // the operator library named by FLAGOS_BPU_OPLIB; without it every kernel
-  // takes the CPU round-trip. Conf key: drobotics.
+  // D-Robotics RDK BPU. Native S600 VPU kernels in backends/bpu/ load
+  // libs600ops via S600OPS_LIB/S600OPS_ROOT; a kernel without the library
+  // raises instead of taking a CPU round-trip. Conf key: drobotics.
   kDrobotics,
   kNvidia,         // Published vendor-native precision entries; never boxing.
   kHygon,          // Published HCU precision entries on PrivateUse1 storage.
   kThead,          // Published T-Head SDK precision entries.
+  kBiren,          // Biren SUPA vendor kernels (conf key: biren).
   // No accelerated implementation on this platform. The op is deliberately not
   // registered on PrivateUse1, so it reaches the boxed cpu_fallback instead of
   // arriving here with an empty kernel slot. Recorded explicitly (rather than

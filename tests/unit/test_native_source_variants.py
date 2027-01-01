@@ -80,7 +80,7 @@ def test_policy_requires_the_selected_native_build(policy, tmp_path):
 
 @pytest.mark.parametrize(
     "vendor",
-    ["ascend", "iluvatar", "metax", "mthreads", "thead", "tsingmicro"],
+    ["ascend", "hygon", "iluvatar", "metax", "mthreads", "thead", "tsingmicro"],
 )
 def test_sources_require_native_hosts_without_bundling_vendor_torch(vendor):
     policy = cohort.load_build_policy(ROOT).source_policy(vendor)

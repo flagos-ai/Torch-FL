@@ -289,6 +289,44 @@ that host and its cache. See the
 | `FLAGOS_BPU_X86_EMULATOR` | Runtime | Unset | BPU x86_64 emulator binary. Useful because the distro `box64` is usually too old for hbdk4, or the user has one that is not in `PATH` |
 | `FLAGOS_BPU_X86_STUBS` | Runtime | `<x86 python prefix>/../stubs` | Directory of import-only stand-ins for numba and torch, which hbdk4's ONNX entry point imports unconditionally |
 
+### S600 compiled prefill
+
+| Variable | Scope | Default | Purpose |
+|----------|-------|---------|---------|
+| `FLAGOS_S600_PREFILL_EXEC` | Runtime | `0` (off) | Set to `1` before compilation to opt into the static Qwen3-0.6B prefill executor. Only the validated cache-free 16-token graph is eligible. A changed graph, parameter or buffer runs through FX instead. |
+
+### S600 A3 decode
+
+The A3 decode pipeline (`FLAGOS_S600_A3=1`, Qwen3-0.6B on the S600 BPU) is
+described in full in the [S600 A3 decode guide](../vendors/bpu/s600_a3_decode.md):
+model package layout, weight export, data flow and limitations. The variables
+below are its production and override surface; the debug-only knobs
+(`FLAGOS_S600_A3_NLAYERS`, `_LOAD`, `_FIX`, `_A2FIX`, `_SMOKE*`, `_RO`,
+`_CACHE_A2IN`, `_A1A2`, `_MEMPROBE`, `_DEBUG_DIR`) are listed in that guide
+under "Debug-only variables" and are never needed for a normal run.
+
+| Variable | Scope | Default | Purpose |
+|----------|-------|---------|---------|
+| `FLAGOS_S600_A3` | Runtime | `0` (off) | Enable the S600 A3 decode pipeline (P'/A1/host QK4/A2/T1/T2/T3) for Qwen3-0.6B. Off by default; when off the legacy FD path is untouched |
+| `FLAGOS_S600_A3_MODELS` | Runtime | `~/.cache/torch_fl/s600ops/models/qwen3-0.6b-a3-0.3.0` | A3 model package root: `a3qkv8s_k/` `a1q4b/` `a2qk4a/` `a3_t1/` `a3_t2/` `a3_t3/` `qktab.bin` `a3_sK.bin` `a3_sV.bin` |
+| `FLAGOS_S600_A3_WEIGHTS` | Runtime | `~/.cache/torch_fl/s600ops/weights/qwen3-0.6b-a3-0.3.0` | A3 weights root with `w2/` (q/k/v/o/gate/up/down bcat+scale), `qkv/` (A3 QKV slices) and `norm/`; exported by the weights script, not shipped |
+| `FLAGOS_S600_A3_ASYNC` | Runtime | `1` (on) | Use the s600ops async stream/event pipeline (3-4 waits per layer). Set `0` to fall back to the synchronous path |
+| `FLAGOS_S600_A3_FREE_F16` | Runtime | `1` (A3 on), `0` (A3 off) | Drop the Python-side f16 q/k/v/o/gate/up/down weights and the f16 KV cache before loading the A3 arenas (saves memory; needed for the 28-layer package). Off for the legacy path |
+| `FLAGOS_S600_A3_CACHE` | Runtime | `1` (on) | Allocate task-internal A3 scratch buffers BPU-cacheable. Set `0` to allocate everything non-cacheable |
+| `FLAGOS_S600_A3_STATS` | Runtime | `0` (off) | Print one `FD_A3_DECODE` phase-breakdown line per decoded token |
+| `FLAGOS_S600_A3_P_DIR` | Runtime | `Unset` | Override the P' model directory (default `<MODELS>/a3qkv8s_k`) |
+| `FLAGOS_S600_A3_A1_DIR` | Runtime | `Unset` | Override the A1 model directory (default `<MODELS>/a1q4b`) |
+| `FLAGOS_S600_A3_A2_DIR` | Runtime | `Unset` | Override the A2 model directory (default `<MODELS>/a2qk4a`) |
+| `FLAGOS_S600_A3_T1_DIR` | Runtime | `Unset` | Override the T1 model directory (default `<MODELS>/a3_t1`) |
+| `FLAGOS_S600_A3_T2_DIR` | Runtime | `Unset` | Override the T2 model directory (default `<MODELS>/a3_t2`) |
+| `FLAGOS_S600_A3_T3_DIR` | Runtime | `Unset` | Override the T3 model directory (default `<MODELS>/a3_t3`) |
+| `FLAGOS_S600_A3_QKTAB` | Runtime | `Unset` | Override the rope/qknorm table file (default `<MODELS>/qktab.bin`) |
+| `FLAGOS_S600_A3_SK` | Runtime | `Unset` | Override the K scale table (default `<MODELS>/a3_sK.bin`) |
+| `FLAGOS_S600_A3_SV` | Runtime | `Unset` | Override the V scale table (default `<MODELS>/a3_sV.bin`) |
+| `FLAGOS_S600_A3_W2_DIR` | Runtime | `Unset` | Override the W2 weights directory (default `<WEIGHTS>/w2`) |
+| `FLAGOS_S600_A3_QKV_WEIGHTS` | Runtime | `Unset` | Override the A3 QKV weights directory (default `<WEIGHTS>/qkv`) |
+| `FLAGOS_S600_A3_NORM_WEIGHTS` | Runtime | `Unset` | Override the norm weights directory (default `<WEIGHTS>/norm`) |
+
 ## Interoperability variables
 
 Names torch_fl reads or writes but does not own. Each is a contract with another

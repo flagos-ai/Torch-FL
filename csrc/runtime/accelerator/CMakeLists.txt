@@ -168,6 +168,10 @@ elseif(_flagos_is_iluvatar)
   # streams. Both are supplied by CoreX without a dependency on CUDA torch.
   target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR})
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${CUDA_RUNTIME_LIB} cuda)
+elseif(_flagos_is_biren)
+  find_package(Threads REQUIRED)
+  target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR})
+  target_link_libraries(${LIBRARY_NAME} PRIVATE biren_runtime Threads::Threads)
 elseif(_flagos_is_cambricon)
   # Cambricon MLU: the runtime sources are the cambricon/ ones (cnrtMalloc,
   # cnrtQueue_t, cnrtNotifier_t) and there is no CUDA toolkit on the host, so

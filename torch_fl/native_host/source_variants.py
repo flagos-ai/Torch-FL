@@ -22,7 +22,7 @@ BYTECODE_DIRECTORY = "published_sources"
 def validate(policy):
     vendor_requirements = {
         "nvidia": True,
-        "hygon": True,
+        "hygon": False,
         "metax": False,
         "ascend": False,
         "mthreads": False,

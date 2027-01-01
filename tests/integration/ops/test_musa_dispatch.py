@@ -65,7 +65,7 @@ _OPS = {
     "add.Tensor": ("a + b", "musa"),
     "mul.Tensor": ("a * b", "musa"),  # mudnn native only
     "_softmax": ("torch.softmax(a, -1)", "musa"),  # Float uses vendor reduction order.
-    "relu": ("torch.relu(a)", "flagos_python"),  # FlagGems coverage
+    "relu": ("torch.relu(a)", "musa"),  # Float uses the vendor precision route.
 }
 
 # Ops mudnn has no mode for, so they are served by FlagGems rather than the
@@ -1023,6 +1023,90 @@ class TestMusaMixedDeviceOperandOrder:
         out = fn(scalar, t)
         assert out.device.type == "flagos"
         torch.testing.assert_close(out.cpu(), fn(scalar, t_cpu))
+
+
+class TestMusaConvMixedDeviceOperands:
+    """Stage mixed operands on the accelerator before calling muDNN (#524)."""
+
+    @pytest.mark.musa
+    def test_conv2d_cpu_weight(self):
+        x_cpu = torch.randn(2, 3, 8, 8)
+        w_cpu = torch.randn(4, 3, 3, 3)
+        out = torch.nn.functional.conv2d(x_cpu.to(DEVICE), w_cpu)
+        assert out.device.type == "flagos"
+        torch.testing.assert_close(
+            out.cpu(),
+            torch.nn.functional.conv2d(x_cpu, w_cpu),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+
+    @pytest.mark.musa
+    def test_conv2d_cpu_bias(self):
+        """The bias must be staged before the separate broadcast add."""
+        x_cpu = torch.randn(2, 3, 8, 8)
+        w_cpu = torch.randn(4, 3, 3, 3)
+        b_cpu = torch.randn(4)
+        out = torch.nn.functional.conv2d(x_cpu.to(DEVICE), w_cpu.to(DEVICE), b_cpu)
+        assert out.device.type == "flagos"
+        torch.testing.assert_close(
+            out.cpu(),
+            torch.nn.functional.conv2d(x_cpu, w_cpu, b_cpu),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+
+    @pytest.mark.musa
+    def test_conv2d_backward_cpu_input(self):
+        """Use the accelerator shared by the weight and output gradient."""
+        x_cpu = torch.randn(2, 3, 8, 8)
+        w_cpu = torch.randn(4, 3, 3, 3)
+        go = torch.ones(2, 4, 6, 6, device=DEVICE)
+        grad_input, grad_weight, grad_bias = (
+            torch.ops.aten.convolution_backward_overrideable(
+                go,
+                x_cpu,
+                w_cpu.to(DEVICE),
+                [1, 1],
+                [0, 0],
+                [1, 1],
+                False,
+                [0, 0],
+                1,
+                [True, True, True],
+            )
+        )
+        assert grad_input.device.type == "flagos"
+        assert grad_weight.device.type == "flagos"
+        x_ref = x_cpu.clone().requires_grad_(True)
+        w_ref = w_cpu.clone().requires_grad_(True)
+        torch.nn.functional.conv2d(x_ref, w_ref).backward(go.cpu())
+        torch.testing.assert_close(grad_weight.cpu(), w_ref.grad, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(grad_input.cpu(), x_ref.grad, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(grad_bias.cpu(), go.cpu().sum((0, 2, 3)))
+
+    @pytest.mark.musa
+    def test_layer_norm_backward_cpu_affine(self):
+        x = torch.randn(4, 16)
+        w, b = torch.randn(16), torch.randn(16)
+        grad = torch.randn_like(x)
+        _, mean, rstd = torch.native_layer_norm(x, [16], w, b, 1e-5)
+        backward = torch.ops.aten.native_layer_norm_backward.default
+        mask = [True, True, True]
+        expected = backward(grad, x, [16], mean, rstd, w, b, mask)
+        actual = backward(
+            grad.to(DEVICE),
+            x.to(DEVICE),
+            [16],
+            mean.to(DEVICE),
+            rstd.to(DEVICE),
+            w,
+            b,
+            mask,
+        )
+        for result, reference in zip(actual, expected):
+            assert result.device == torch.device(DEVICE)
+            torch.testing.assert_close(result.cpu(), reference, rtol=1e-3, atol=1e-3)
 
 
 class TestMusaDegenerateStride:

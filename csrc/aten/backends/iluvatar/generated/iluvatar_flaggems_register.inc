@@ -123,12 +123,46 @@
 //   - upsample_bicubic2d
 //   - view_as_real
 //   - where.self_out
+//   - zeros_like
 //
-// Total: 581 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
+// Total: 582 ops registered here, 10 further FlagGems ops already claimed by iluvatar_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
   m.impl("_adaptive_avg_pool3d_backward", WrapperPrivAdaptiveAvgPool3dBackward);
+  m.impl("_amp_foreach_non_finite_check_and_unscale_", [](at::TensorList grads, at::Tensor& found, const at::Tensor& inverse) {
+    using namespace at::native::flagos;
+    TORCH_CHECK(GetBackendForOp("_amp_foreach_non_finite_check_and_unscale_") == Backend::kFlagGems,
+                "AMP unscale requires the FlagGems route");
+    TORCH_CHECK(found.device() == inverse.device() && found.numel() == 1 && inverse.numel() == 1 &&
+                found.scalar_type() == at::kFloat && inverse.scalar_type() == at::kFloat,
+                "AMP unscale expects single-element float tensors on the same device");
+    std::vector<at::Tensor> dense;
+    for (const auto& grad : grads) {
+      TORCH_CHECK(grad.device() == found.device() && grad.layout() == at::kStrided &&
+                  (grad.scalar_type() == at::kFloat || grad.scalar_type() == at::kHalf ||
+                   grad.scalar_type() == at::kBFloat16), "unsupported AMP gradient");
+      dense.push_back(grad.contiguous());
+    }
+    CallPythonOp_Generic("flag_gems.ops._amp_foreach_non_finite_check_and_unscale_",
+                         {dense, found, inverse});
+    for (size_t i = 0; i < dense.size(); ++i) {
+      if (!dense[i].is_same(grads[i])) grads[i].copy_(dense[i]);
+    }
+  });
+  m.impl("_amp_update_scale_", [](at::Tensor& scale, at::Tensor& tracker, const at::Tensor& found,
+      double growth, double backoff, int64_t interval) -> at::Tensor& {
+    using namespace at::native::flagos;
+    TORCH_CHECK(GetBackendForOp("_amp_update_scale_") == Backend::kFlagGems,
+                "AMP scale update requires the FlagGems route");
+    TORCH_CHECK(scale.device() == tracker.device() && scale.device() == found.device() &&
+                scale.numel() == 1 && tracker.numel() == 1 && found.numel() == 1 &&
+                scale.scalar_type() == at::kFloat && tracker.scalar_type() == at::kInt &&
+                found.scalar_type() == at::kFloat, "invalid AMP scale, tracker or found_inf");
+    CallPythonOp_Generic("flag_gems.ops._amp_update_scale_",
+                         {scale, tracker, found, growth, backoff, interval});
+    return scale;
+  });
   m.impl("_batch_norm_with_update_functional", WrapperPrivBatchNormWithUpdateFunctional);
   m.impl("_cdist_forward", WrapperPrivCdistForward);
   m.impl("_cholesky_solve_helper", WrapperPrivCholeskySolveHelper);
@@ -706,4 +740,3 @@
   m.impl("xlogy_.Tensor", WrapperXlogyInplaceTensor);
   m.impl("zero_", WrapperZeroInplace);
   m.impl("zeros", WrapperZeros);
-  m.impl("zeros_like", WrapperZerosLike);

@@ -4,11 +4,160 @@
 #include <hip/hip_runtime.h>
 #include <rocprim/block/block_reduce.hpp>
 #include <rocprim/device/device_radix_sort.hpp>
+#include <rocprim/device/device_reduce.hpp>
+#include <rocprim/device/device_transform.hpp>
+#include <rocprim/iterator/constant_iterator.hpp>
+#include <rocprim/device/device_scan.hpp>
+#include <rocprim/device/device_select.hpp>
 #include <rocprim/iterator/counting_iterator.hpp>
+#include <rocprim/iterator/transform_iterator.hpp>
 
 #include "hygon_primitives.h"
 
 namespace at::native::flagos::hygon {
+
+namespace {
+struct CheckedGather {
+  const int64_t* src;
+  const int64_t* index;
+  int64_t extent, stride, step;
+  bool wrap;
+  int* error;
+
+  __device__ int64_t operator()(int i) const {
+    auto key = index[i * step];
+    if (wrap && key < 0) key += extent;
+    if (key < 0 || key >= extent) {
+      atomicMax(error, i + 1);
+      return 0;
+    }
+    return src[key * stride];
+  }
+};
+}  // namespace
+
+int GatherVector(const int64_t* src, int64_t extent, int64_t stride, const int64_t* index,
+                 int64_t step, int size, bool wrap, int64_t* output, int* error,
+                 int* position, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  auto err = hipMemsetAsync(error, 0, sizeof(*error), stream);
+  if (err != hipSuccess) return err;
+  err = rocprim::transform(rocprim::counting_iterator<int>(0), output, size,
+                           CheckedGather{src, index, extent, stride, step, wrap, error}, stream);
+  if (err != hipSuccess) return err;
+  err = hipMemcpyAsync(position, error, sizeof(*position), hipMemcpyDeviceToHost, stream);
+  if (err != hipSuccess) return err;
+  return hipStreamSynchronize(stream);
+}
+
+int LongSequence(int64_t* output, int size, bool ones, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  if (ones) return rocprim::transform(rocprim::constant_iterator<int64_t>(1), output,
+                                      size, rocprim::identity<int64_t>{}, stream);
+  return rocprim::transform(rocprim::counting_iterator<int64_t>(0), output, size,
+                            rocprim::identity<int64_t>{}, stream);
+}
+
+int ClearLong(int64_t* output, int size, void* stream) {
+  return hipMemsetAsync(output, 0, size * sizeof(int64_t), static_cast<hipStream_t>(stream));
+}
+
+int CompareLong(const int64_t* lhs, const int64_t* rhs, bool* output, int size, void* stream) {
+  return rocprim::transform(lhs, rhs, output, size, rocprim::not_equal_to<int64_t>{},
+                            static_cast<hipStream_t>(stream));
+}
+
+int ReduceLong(void* scratch, size_t& bytes, const int64_t* input, int64_t* output,
+               int size, bool minimum, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  if (minimum) return rocprim::reduce(scratch, bytes, input, output, size,
+                                      rocprim::minimum<int64_t>{}, stream);
+  return rocprim::reduce(scratch, bytes, input, output, size, rocprim::maximum<int64_t>{}, stream);
+}
+
+int ReduceAny(void* scratch, size_t& bytes, const bool* input, bool* output,
+              int size, void* stream) {
+  return rocprim::reduce(scratch, bytes, input, output, size, rocprim::maximum<bool>{},
+                         static_cast<hipStream_t>(stream));
+}
+
+int PrefixSum(void* scratch, size_t& bytes, const int64_t* input, int64_t* output,
+              int size, void* stream) {
+  // Use unsigned addition for ATen's wrapping int64 arithmetic.
+  return rocprim::inclusive_scan(scratch, bytes, reinterpret_cast<const uint64_t*>(input),
+                                 reinterpret_cast<uint64_t*>(output), size,
+                                 rocprim::plus<uint64_t>{}, static_cast<hipStream_t>(stream));
+}
+
+int SelectVector(void* scratch, size_t& bytes, const bool* mask, const int64_t* source, int64_t* output,
+                  int64_t* count, int size, int64_t* length, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  auto err = source
+      ? rocprim::select(scratch, bytes, source, mask, output, count, size, stream)
+      : rocprim::select(scratch, bytes, rocprim::counting_iterator<int64_t>(0),
+                        mask, output, count, size, stream);
+  if (!scratch || err != hipSuccess) return err;
+  err = hipMemcpyAsync(length, count, sizeof(*length), hipMemcpyDeviceToHost, stream);
+  if (err != hipSuccess) return err;
+  return hipStreamSynchronize(stream);
+}
+
+namespace {
+// Normalize negative inputs before scanning. The absorbing states make addition
+// associative even if multiple tiles overflow or a later count is negative.
+struct RepeatCount {
+  __host__ __device__ int64_t operator()(int64_t n) const { return n < 0 ? -1 : n; }
+};
+
+struct CheckedSum {
+  __host__ __device__ int64_t operator()(int64_t a, int64_t b) const {
+    if (a == -1 || b == -1) return -1;
+    if (a == -2 || b == -2 || a > INT64_MAX - b) return -2;
+    return a + b;
+  }
+};
+
+__global__ void CheckSize(int64_t* status, const int64_t* last, int64_t expected) {
+  const auto n = *last;
+  *status = n < 0 ? n : (n == expected ? 0 : -3);
+  return;
+}
+
+__global__ void ExpandRows(const int64_t* prefix, int64_t* output, int size) {
+  // One wave per row. Use unsigned offsets for the final partial wave.
+  const int row = blockIdx.x * 4 + threadIdx.x / 64;
+  if (row >= size) return;
+  const uint64_t begin = row ? prefix[row - 1] : 0;
+  const uint64_t end = prefix[row];
+  for (uint64_t i = begin + threadIdx.x % 64; i < end; i += 64) output[i] = row;
+  return;
+}
+}  // namespace
+
+int ScanRepeats(void* scratch, size_t& bytes, const int64_t* counts, int64_t* prefix,
+                int size, bool known, int64_t expected, int64_t* status, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  const auto input = rocprim::make_transform_iterator(counts, RepeatCount{});
+  auto err = rocprim::inclusive_scan(scratch, bytes, input, prefix, size, CheckedSum{}, stream);
+  if (!scratch || err != hipSuccess) return err;
+  auto* last = prefix + size - 1;
+  if (known) {
+    CheckSize<<<1, 1, 0, stream>>>(last + 1, last, expected);
+    err = hipGetLastError();
+    if (err != hipSuccess) return err;
+    ++last;
+  }
+  // Preserve immediate eager errors before allocating or launching the writer.
+  err = hipMemcpyAsync(status, last, sizeof(*status), hipMemcpyDeviceToHost, stream);
+  if (err != hipSuccess) return err;
+  return hipStreamSynchronize(stream);
+}
+
+int ExpandRepeats(const int64_t* prefix, int64_t* output, int size, void* stream) {
+  ExpandRows<<<(size - 1) / 4 + 1, 256, 0, static_cast<hipStream_t>(stream)>>>(
+      prefix, output, size);
+  return hipGetLastError();
+}
 
 int SortPairs(void* scratch, size_t& bytes, const int64_t* src, int64_t* values,
               int64_t* indices, int count, bool descending, void* raw_stream) {

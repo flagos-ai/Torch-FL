@@ -34,7 +34,7 @@ FLAGOS_ACCELERATOR=musa pip install --no-build-isolation -v -e .
 ```
 
 Build flags:
-- `FLAGOS_ACCELERATOR=musa`: selects the MUSA build path and enables `FLAGOS_BUILD_VENDOR=ON`
+- `FLAGOS_ACCELERATOR=musa` enables `FLAGOS_BUILD_VENDOR=ON` automatically. MUSA requires this setting, so `setup.py` rejects `FLAGOS_BUILD_VENDOR=OFF` before compilation.
 - `FLAGOS_BUILD_VENDOR=ON`: compiles generated `mudnn` operator kernels (automatic when `FLAGOS_ACCELERATOR=musa`)
 - `FLAGOS_BUILD_FLAGGEMS=ON`: compiles the optional Python dispatcher callers into the same wheel; runtime routing comes from `backends_mthreads.conf`
 - CMake requires both `libmudnn.so` and `include/mudnncxx/mudnn.h` to compile
@@ -394,16 +394,6 @@ selected at build time and there is no `FLAGOS_USE_FLAGGEMS` opt-in to set: the
 generated `backends_mthreads.conf` already decides the routing, and native
 mudnn/muRAND plus CPU fallback remain usable for the ops it sends to `musa` or
 `none`.
-
-## Build without native kernels
-
-To build the runtime layer only (device/memory/stream support) with no native operator kernels:
-
-```bash
-FLAGOS_ACCELERATOR=musa FLAGOS_BUILD_VENDOR=OFF pip install --no-build-isolation -v -e .
-```
-
-All compute ops will fall back to CPU. This mode is useful for testing the runtime layer in isolation.
 
 ## Reference Documentation
 

@@ -17,6 +17,7 @@
 import ctypes
 from functools import lru_cache
 import os
+import sys
 
 import torch
 
@@ -262,6 +263,10 @@ class AclStream:
     def __del__(self):
         handle = getattr(self, "_handle", None)
         if handle and getattr(self, "_owns_handle", False) and _acl is not None:
+            core = (getattr(sys, "modules", None) or {}).get("torch_fl._C")
+            prepare = getattr(core, "_prepare_stream_destroy", None)
+            if prepare is not None:
+                prepare(handle)
             _acl.aclrtDestroyStream(_handle(handle))
             self._handle = None
 

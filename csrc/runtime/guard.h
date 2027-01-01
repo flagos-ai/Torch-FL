@@ -11,7 +11,9 @@
 
 #include <flagos.h>
 
-#if (defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <mcr/mc_runtime_api.h>
+#elif (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include <cuda_runtime_api.h>
 #endif
 
@@ -39,6 +41,9 @@
 #if !defined(USE_CAMBRICON) && defined(FLAGOS_ACCEL_CAMBRICON)
 #define USE_CAMBRICON 1
 #endif
+#if !defined(USE_BIREN) && defined(FLAGOS_ACCEL_BIREN)
+#define USE_BIREN 1
+#endif
 #if !defined(USE_GCU) && defined(FLAGOS_ACCEL_GCU)
 #define USE_GCU 1
 #endif
@@ -61,7 +66,8 @@
 #endif
 
 #if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
-    defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA)
+    defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA) || \
+    defined(USE_BIREN)
 #define FLAGOS_GUARD_HAS_OWNED_STREAM 1
 #include <c10/core/DeviceGuard.h>
 #include "runtime/allocator/caching_device_allocator.h"
@@ -79,8 +85,17 @@
 #include "runtime/accelerator/mthreads/musa_stream.h"
 #endif
 
+#ifdef USE_BIREN
+#include "runtime/accelerator/biren/biren_stream.h"
+#endif
+
+#ifdef USE_BPU
+#include <c10/core/DeviceGuard.h>
+#include "runtime/allocator/caching_device_allocator.h"
+#endif
+
 #if defined(USE_ILUVATAR) || defined(USE_CAMBRICON) || defined(USE_MPS) || \
-    defined(USE_GCU) || FLAGOS_GUARD_HAS_OWNED_STREAM
+    defined(USE_GCU) || defined(USE_BPU) || FLAGOS_GUARD_HAS_OWNED_STREAM
 #define FLAGOS_GUARD_HAS_PLATFORM_STREAM 1
 #else
 #define FLAGOS_GUARD_HAS_PLATFORM_STREAM 0
@@ -88,7 +103,11 @@
 
 namespace c10::flagos {
 
-#if (defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+constexpr unsigned kOwnedStreamFlags = musaStreamNonBlocking;
+#elif defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+constexpr unsigned kOwnedStreamFlags = mcStreamNonBlocking;
+#elif (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 constexpr unsigned kOwnedStreamFlags = cudaStreamNonBlocking;
 #else
 constexpr unsigned kOwnedStreamFlags = 0;
@@ -285,7 +304,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     return getNewStream(d);
 #elif defined(USE_GCU)
     return getNewStream(d);
-#elif defined(USE_MUSA)
+#elif defined(USE_MUSA) || defined(USE_BIREN)
     return getNewStream(d, isHighPriority ? -1 : 0);
 #elif FLAGOS_GUARD_HAS_PLATFORM_STREAM
     auto device = ResolvePlatformStreamDevice(d);
@@ -311,7 +330,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     TORCH_CHECK(::StreamCreateWithPriority(&stream, kOwnedStreamFlags, priority) == Success,
                 "accelerator stream creation failed");
 #else
-    ::StreamCreateWithPriority(&stream, 0, priority);
+    ::StreamCreateWithPriority(&stream, kOwnedStreamFlags, priority);
 #endif
     return MakePlatformDeviceStream(device, stream);
 #else
@@ -369,6 +388,11 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     const auto stream = at::native::flagos::musa::GetMusaStreamFromPool(device, priority);
     TORCH_CHECK(stream, "MUSA stream creation failed");
     return MakePlatformDeviceStream(device, reinterpret_cast<Stream_t>(stream));
+#elif defined(USE_BIREN)
+    const auto device = ResolvePlatformStreamDevice(d);
+    const auto stream = ::biren::GetStreamFromPool(device, priority);
+    TORCH_CHECK(stream, "Biren SUPA stream creation failed");
+    return MakePlatformDeviceStream(device, stream);
 #elif FLAGOS_GUARD_HAS_PLATFORM_STREAM
     auto device = ResolvePlatformStreamDevice(d);
 #if FLAGOS_GUARD_HAS_OWNED_STREAM
@@ -391,7 +415,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
       corex_priority = greatest;
     }
     Stream_t stream = nullptr;
-    ::StreamCreateWithPriority(&stream, 0, corex_priority);
+    ::StreamCreateWithPriority(&stream, kOwnedStreamFlags, corex_priority);
     return MakePlatformDeviceStream(device, stream);
 #endif
 #else
@@ -479,18 +503,12 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
   void recordDataPtrOnStream(
       const c10::DataPtr& data_ptr,
       const c10::Stream& stream) const override {
-#if defined(USE_ASCEND)
+#if defined(USE_ASCEND) || FLAGOS_GUARD_HAS_OWNED_STREAM || defined(USE_MPS) || \
+    defined(USE_GCU) || defined(USE_BPU)
     if (CachingDeviceAllocator::is_enabled()) {
       c10::OptionalDeviceGuard device_guard;
       if (getDevice() != stream.device()) device_guard.reset_device(stream.device());
-      GetCachingAllocator()->record_stream(
-          data_ptr, reinterpret_cast<Stream_t>(AscendStreamHandle(stream)));
-    }
-#elif FLAGOS_GUARD_HAS_OWNED_STREAM || defined(USE_MPS) || defined(USE_GCU)
-    if (CachingDeviceAllocator::is_enabled()) {
-      c10::OptionalDeviceGuard device_guard;
-      if (getDevice() != stream.device()) device_guard.reset_device(stream.device());
-      GetCachingAllocator()->record_stream(data_ptr, PlatformStreamHandle(stream));
+      GetCachingAllocator()->record_stream(data_ptr, stream);
     }
 #endif
   }

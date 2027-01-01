@@ -113,6 +113,7 @@ PLATFORMS = sorted(PLATFORM_REGISTRATION)
 CONF_MATCHES_REGISTRATION_PLATFORMS = [
     "apple",
     "ascend",
+    "biren",
     "enflame",
     "iluvatar",
     "kunlunxin",
@@ -289,7 +290,7 @@ def test_full_coverage_confs_share_one_op_set():
     # FlagGems-primary conf (iluvatar) and the CUDA-boxing confs (dcu, metax,
     # ppu).  ``backends_nvidia.conf`` is the *base*
     list (the one ``codegen_ops.py`` rewrites) and therefore lacks the three
-    widened ops; ``backends_drobotics.conf`` routes 34 ops to its own kernel
+    widened ops; ``backends_drobotics.conf`` routes ops to its own kernel
     and ``backends_tsingmicro.conf`` is hand-written and sparse.  Those two are
     asserted separately.
     """
@@ -373,10 +374,12 @@ def test_vendor_routes_are_registered(platform):
     op to a vendor kernel names a backend no call can arrive at.  The call
     would raise "backend not registered" instead of falling back to CPU.
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
     vendor_routed = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() == platform
+        op
+        for op, value in routes.items()
+        if any(part.rsplit(":", 1)[-1].strip() == platform for part in value.split(";"))
     }
     unregistered = sorted(vendor_routed - registered)
     assert not unregistered, (
@@ -394,16 +397,35 @@ def test_accelerated_routes_are_registered(platform):
     only reaches a kernel if the op is claimed on PrivateUse1.  An op left
     unregistered with an accelerated route raises "backend not registered".
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
-    accelerated = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() != "none"
-    }
+    accelerated = {op for op, value in routes.items() if value != "none"}
     unregistered = sorted(accelerated - registered)
     assert not unregistered, (
         f"{platform}: {len(unregistered)} accelerated routes name ops not "
         f"in the registration set: {unregistered[:10]}"
     )
+
+
+@pytest.mark.anyplatform
+def test_iluvatar_index_select_routes_are_native_host_only(monkeypatch):
+    monkeypatch.syspath_prepend(REPO_ROOT / "scripts/codegen")
+    import codegen_flaggems_register as claims
+    import gen_vendor_confs as confs
+
+    ordinary = claims.conf_routes("iluvatar")
+    native = confs.native_host_routes("iluvatar", ordinary)
+    registration = PLATFORM_REGISTRATION["iluvatar"]
+    fragment = ATEN_DIR / registration["native_host"]
+    assert fragment.read_text() == claims.render_native_hosts(
+        "iluvatar", claims.wrapper_map(), claims.flaggems_kernel_ops()
+    )
+    for op in ("index_select", "index_select.out"):
+        assert ordinary[op] == "none"
+        assert native[op] == "flaggems"
+        assert op in _registered_ops(fragment)
+        for kind in ("vendor", "flaggems"):
+            assert op not in _registered_ops(ATEN_DIR / registration[kind])
 
 
 @pytest.mark.anyplatform
@@ -424,11 +446,9 @@ def test_registered_ops_are_never_left_at_none(platform):
     Registration claiming an op and the conf leaving it at ``none`` is drift:
     the kernel exists but no call reaches it.
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
-    none_ops = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() == "none"
-    }
+    none_ops = {op for op, value in routes.items() if value == "none"}
     stranded = sorted(none_ops & registered)
     assert not stranded, (
         f"{platform}: {len(stranded)} ops are registered but routed to "
@@ -490,6 +510,8 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
                 "drobotics",
             )
         ],
+        ("biren", {"FLAGOS_BUILD_FLAGGEMS": "OFF"}, ["vendor"]),
+        ("biren", {"FLAGOS_BUILD_VENDOR": "OFF", "FLAGOS_BUILD_FLAGGEMS": "OFF"}, []),
         ("enflame", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("kunlunxin", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["base", "flaggems"]),
         ("mthreads", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
@@ -499,6 +521,21 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
         ("hygon", {}, ["vendor", "flaggems"]),
         ("hygon", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["vendor", "flaggems", "native_host"]),
+        (
+            "iluvatar",
+            {"FLAGOS_NATIVE_HOSTS": "ON"},
+            ["vendor", "flaggems", "native_host"],
+        ),
+        (
+            "iluvatar",
+            {"FLAGOS_NATIVE_HOSTS": "ON", "FLAGOS_BUILD_VENDOR": "OFF"},
+            ["flaggems", "native_host"],
+        ),
+        (
+            "iluvatar",
+            {"FLAGOS_NATIVE_HOSTS": "ON", "FLAGOS_BUILD_FLAGGEMS": "OFF"},
+            ["vendor"],
+        ),
         ("thead", {}, ["flaggems"]),
         ("thead", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("metax", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
@@ -756,11 +793,10 @@ def test_conf_route_counts_are_stable():
         # Native indexing and the SDPA mask out variant use ACLNN.
         # amin, amax and nll_loss_backward also use their registered ACLNN kernels.
         "ascend": {"ascend": 225, "flaggems": 213, "none": 1607},
-        # The BPU is native: 34 ops route to the generated kernel layer, the
-        # rest to `none`. Those kernels submit .hbm artifacts from
-        # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
-        # a routing table cannot express.
-        "drobotics": {"none": 2011, "drobotics": 34},
+        # Biren's three dtype-specific routes have a base route of none.
+        "biren": {"none": 2045},
+        # The native S600 registry includes add.out for math SDPA masks.
+        "drobotics": {"none": 1961, "drobotics": 84},
         # Measured on H100 after rebasing onto the main that carries #340.
         # #340 added three exception groups (cuda_route_exceptions for
         # contract/compile defects -- since renamed flaggems_route_exceptions,

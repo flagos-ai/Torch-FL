@@ -647,8 +647,8 @@ tests live alongside it:
 1. **torch >= 2.0 required**: Older PyTorch versions don't have `torch.compile`
 2. **Inductor-compatible ops only**: Custom C++ ops may not fuse
 3. **Dynamic shapes**: Some models with dynamic shapes may not compile
-4. **CUDA graphs off**: `torch.cuda.CUDAGraph` is a dummy class in the CPU torch
-   wheel, so `triton.cudagraphs` is forced off even under `mode="max-autotune"`
+4. **CUDA graphs off**: The compiler keeps `triton.cudagraphs` off even under
+   `mode="max-autotune"`. Hygon and MetaX support explicit eager capture.
 5. **FlagTree maturity**: Backend support varies by hardware; Hygon HCU is
    validated on `gfx936` and MetaX on C550/MACA 3.8.0, while other vendor
    backends remain untested here

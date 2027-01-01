@@ -341,8 +341,14 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention as sdpa
 
 q = torch.randn(1, 2, 64, 64).to("flagos:0")
+if torch_fl._build_config.NATIVE_HOSTS:
+    before = torch_fl.native_host.enqueue_origins()
 with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
     fused = sdpa(q, q, q)
+if torch_fl._build_config.NATIVE_HOSTS:
+    after = torch_fl.native_host.enqueue_origins()
+    assert after["native"]["_flash_attn_kernel"] == before["native"].get("_flash_attn_kernel", 0) + 1
+    assert after["python"] == before["python"]
 with sdpa_kernel(SDPBackend.MATH):
     reference = sdpa(q, q, q)
 torch.testing.assert_close(fused.cpu(), reference.cpu(), atol=2e-5, rtol=1e-4)

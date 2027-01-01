@@ -99,6 +99,7 @@ FLAGGEMS_INC = (
 # one is a per-dtype decision that needs a measured BI-V150 FlagGems gap.
 # ---------------------------------------------------------------------------
 OPS = {
+    "zeros_like": "zeros_like",
     "_convolution": "conv",
     "convolution": "conv_public",
     "native_batch_norm": "batchnorm",
@@ -117,6 +118,7 @@ OPS = {
 # measured on. A kernel tests its op's predicate first and takes the CPU
 # round-trip for anything outside it, so the op stays correct.
 SUPPORTS = {
+    "zeros_like": None,
     "conv": "IluvatarSupportsConvDtype",
     "conv_public": "IluvatarSupportsConvDtype",
     "batchnorm": "IluvatarSupportsBatchNormDtype",
@@ -134,6 +136,7 @@ SUPPORTS = {
 # `_native_batch_norm_legit_no_training`), for the public ones the public leaf;
 # mm/bmm/addmm call themselves.
 AT_OP = {
+    "zeros_like": "zeros_like",
     "_convolution": "_convolution",
     "convolution": "convolution",
     "native_batch_norm": "native_batch_norm",
@@ -1124,7 +1127,11 @@ at::Tensor {kernel}(
   const int64_t n = b.size(1);
   const int device = iluvatar::IluvatarDeviceIndex(a);
   cublasHandle_t handle = iluvatar::GetCublasHandle(device);
-  at::Tensor out = at::empty({{m, n}}, a.options());
+  // ixBLAS rounds scaled half products before the bias addition with a
+  // low-precision destination. Round only once after accumulation.
+  const bool widen = (a.scalar_type() == at::kHalf || a.scalar_type() == at::kBFloat16) &&
+      (!alpha.equal(1) || !beta.equal(1));
+  at::Tensor out = at::empty({{m, n}}, a.options().dtype(widen ? at::kFloat : a.scalar_type()));
   const ixblasDataType_t ab_type = iluvatar::ToBlasDataType(a.scalar_type());
   const ixblasDataType_t c_type = iluvatar::ToBlasDataType(out.scalar_type());
   const ixblasDataType_t compute_type =
@@ -1163,14 +1170,31 @@ at::Tensor {kernel}(
     + """\
   }}
   iluvatar::IluvatarFinishMatrix(device);
-  return out;
+  return widen ? out.to(a.scalar_type()) : out;
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kIluvatar, {kernel})
 """
 )
 
+T_ZEROS_LIKE = """\
+at::Tensor {kernel}(
+    const at::Tensor& self,
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory,
+    ::std::optional<at::MemoryFormat> memory_format) {{
+  auto out = at::empty_like(self, dtype, layout, device, pin_memory, memory_format);
+  out.zero_();
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kIluvatar, {kernel})
+"""
+
 CATEGORIES = {
+    "zeros_like": T_ZEROS_LIKE,
     "conv": T_CONV,
     "conv_public": T_CONV_PUBLIC,
     "batchnorm": T_BATCHNORM,

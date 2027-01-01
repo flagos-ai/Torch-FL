@@ -200,6 +200,9 @@ class Dispatcher {
       case Backend::kNvidia:
         nvidia_fn_.store(fn, std::memory_order_release);
         break;
+      case Backend::kBiren:
+        biren_fn_.store(fn, std::memory_order_release);
+        break;
       // Neither names a kernel set, so there is no slot to fill. kNone is the
       // conf's "no accelerated impl here" verdict; kUncached is the sentinel
       // operator() uses before it has resolved the op. Listed explicitly rather
@@ -487,6 +490,7 @@ class Dispatcher {
       case Backend::kNvidia:        return nvidia_fn_.load(std::memory_order_acquire);
       case Backend::kHygon:         return hygon_fn_.load(std::memory_order_acquire);
       case Backend::kThead:         return thead_fn_.load(std::memory_order_acquire);
+      case Backend::kBiren:         return biren_fn_.load(std::memory_order_acquire);
       case Backend::kTileOps:       return tileops_fn_.load(std::memory_order_acquire);
       // "none" means the platform has no accelerated impl for this op. Codegen
       // is expected to skip m.impl() for it so the call reaches cpu_fallback
@@ -582,6 +586,7 @@ class Dispatcher {
   std::atomic<FnPtr> tileops_fn_{nullptr};
   std::atomic<FnPtr> apple_fn_{nullptr};
   std::atomic<FnPtr> thead_fn_{nullptr};
+  std::atomic<FnPtr> biren_fn_{nullptr};
 };
 
 namespace detail {

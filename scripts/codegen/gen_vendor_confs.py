@@ -2235,6 +2235,8 @@ NATIVE_TRITON_GAPS = {
     # Both are FlagGems-claimed, so `none` sends them to cpu_fallback, which is
     # the reference for each.
     "iluvatar": {
+        # FlagGems #13209 ignores the requested memory format.
+        "zeros_like",
         # FlagGems 5.5 re-enters eigvals and returns invalid pivots or
         # misses singularity checks on the shared indefinite LDL cases.
         "_linalg_eigvals",
@@ -2709,7 +2711,7 @@ METAX_FLAGGEMS_MEASURED = {
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
     "kunlunxin": frozenset({"index_add", "index_add_", "index_select"}),
-    "iluvatar": frozenset({"index_select"}),
+    "iluvatar": frozenset({"index_select", "index_select.out"}),
     "thead": frozenset(
         {
             "bmm.out",
@@ -2739,7 +2741,10 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "bmm",
             "bmm.out",
             "cat",
+            "cat.out",
             "embedding_dense_backward",
+            "gather",
+            "index.Tensor",
             "index_select",
             "mean.dim",
             "mul.Tensor",
@@ -3458,6 +3463,10 @@ def flaggems_python_ops_for(platform: str) -> set:
         ops = set(FLAGGEMS_PYTHON_OPS)
         if platform == "iluvatar":
             ops.update(("add.out", "embedding_dense_backward", "mean.out", "mul.out"))
+            # BI-V150 supports both mutating GradScaler adapters.
+            ops.update(
+                ("_amp_foreach_non_finite_check_and_unscale_", "_amp_update_scale_")
+            )
     else:
         ops = set(FLAGGEMS_PYTHON_OPS_FROZEN)
         if platform == "mthreads":
@@ -3889,6 +3898,14 @@ def route_metax_tileops(
     return "none"
 
 
+def _coverage_backend(value: str) -> str:
+    """Count an op once, including a device route limited to specific dtypes."""
+    base, sep, clauses = value.split("#", 1)[0].partition(";")
+    if base.strip() == "none" and sep:
+        return clauses.split(";", 1)[0].partition(":")[2].strip()
+    return base.strip()
+
+
 def render(
     platform: str,
     vendor: str,
@@ -3916,7 +3933,7 @@ def render(
         }
     counts = {}
     for value in routes.values():
-        backend = value.split("#", 1)[0].split(";", 1)[0].strip()
+        backend = _coverage_backend(value)
         counts[backend] = counts.get(backend, 0) + 1
     total = len(routes)
     covered = total - counts.get("none", 0)
@@ -4001,6 +4018,26 @@ def render(
     for op in sorted(routes):
         lines.append(f"{op} = {routes[op]}")
     return "\n".join(lines) + "\n"
+
+
+# All Biren kernels compute in Float, with device casts for Half and BFloat16.
+BIREN_DTYPES = {
+    "_softmax": "Float,Half,BFloat16",
+    "add.Tensor": "Float,Half,BFloat16",
+    "addmm": "Float,Half,BFloat16",
+    "bmm": "Float,Half,BFloat16",
+    "gelu": "Float,Half,BFloat16",
+    "mm": "Float,Half,BFloat16",
+    "mul.Tensor": "Float,Half,BFloat16",
+    "native_layer_norm": "Float,Half,BFloat16",
+    "neg": "Float,Half,BFloat16",
+    "sigmoid": "Float,Half,BFloat16",
+    "sigmoid_backward": "Float,Half,BFloat16",
+    "silu": "Float,Half,BFloat16",
+    "silu_backward": "Float,Half,BFloat16",
+    "tanh": "Float,Half,BFloat16",
+    "tanh_backward": "Float,Half,BFloat16",
+}
 
 
 def build_all(conf_dir: Path) -> dict:
@@ -4109,6 +4146,15 @@ def build_all(conf_dir: Path) -> dict:
             from native_host_policy import configured_dtype_routes
 
             dtype_routes = configured_dtype_routes(vendor)
+        elif vendor == "biren":
+            # A registration alone makes no promise about its input dtypes.
+            if natives[vendor] != BIREN_DTYPES.keys():
+                raise ValueError(
+                    "Biren registrations and dtype policy differ: "
+                    f"{sorted(natives[vendor] ^ BIREN_DTYPES.keys())}"
+                )
+            for op, dtypes in BIREN_DTYPES.items():
+                routes[op] = f"none; {dtypes}:biren"
         elif vendor == "enflame":
             # Keep the BF16 saved activation on the same rounding path as
             # vendor Torch before the device-side SiLU backward.
@@ -4127,6 +4173,8 @@ def build_all(conf_dir: Path) -> dict:
                             "_softmax",
                             "_softmax_backward_data",
                             "mean.dim",
+                            # FP32 ReLU miscompares under compiled FSDP (FlagGems #13357).
+                            "relu",
                             "pow.Tensor_Scalar",
                             "rsqrt",
                         ),
@@ -4498,7 +4546,7 @@ def print_stats(built: dict) -> None:
         kernels = 0
         for value in routes.values():
             backend, _, annotation = value.partition("#")
-            backend = backend.split(";", 1)[0].strip()
+            backend = _coverage_backend(backend)
             counts[backend] = counts.get(backend, 0) + 1
             if backend == vendor or annotation.strip() == vendor:
                 kernels += 1

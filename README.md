@@ -5,7 +5,7 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.10.x-orange.svg)](https://pytorch.org/)
 [![CI](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml?query=branch%3Amain)
 
-**One PyTorch device type across 13 accelerator platforms.**
+**One PyTorch device type across 14 accelerator platforms.**
 
 [Install](docs/getting-started/installation.md) · [Quick Start](#quick-start) · [Hardware Support](#hardware-support) · [Native Hosts](#experimental-native-flaggems-hosts) · [Docs](docs/) · [简体中文](README_zh.md)
 
@@ -15,9 +15,9 @@ The **FlagOS device** (`flagos`) is a unified device abstraction provided by Fla
 
 With torch-fl, developers can use `device="flagos"` in standard PyTorch APIs across supported accelerators. FlagOS handles the underlying hardware differences, so the same PyTorch code runs without vendor-specific changes wherever the workload is supported.
 
-Supported platforms include NVIDIA, Huawei Ascend, MetaX, Hygon, T-Head PPU, Kunlunxin, Enflame, Moore Threads, TsingMicro, Iluvatar, Cambricon, Apple Silicon, and D-Robotics BPU. Support varies by platform. See [Hardware Support](#hardware-support) and the [Compatibility Matrix](docs/reference/compatibility.md).
+Supported platforms include NVIDIA, Huawei Ascend, MetaX, Hygon, T-Head PPU, Kunlunxin, Enflame, Moore Threads, TsingMicro, Iluvatar, Cambricon, Apple Silicon, D-Robotics BPU, and Biren. Support varies by platform. See [Hardware Support](#hardware-support) and the [Compatibility Matrix](docs/reference/compatibility.md).
 
-![One PyTorch device type across 13 platforms](docs/assets/flagos-device.svg)
+![One PyTorch device type across multiple platforms](docs/assets/flagos-device.svg)
 
 In eager mode, torch-fl [selects a route for each operator](docs/architecture/), so one model can use both FlagGems and vendor kernels.
 
@@ -41,7 +41,7 @@ See the [device selection and synchronization examples](docs/getting-started/qui
 | Task | Platform | How to get started |
 |---|---|---|
 | Capture and replay deterministic inference | Huawei Ascend | Record a forward pass on a dedicated stream with [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend). |
-| Capture and replay GPU operations | NVIDIA, T-Head PPU and Hygon DCU Native Host builds | Use [`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) with CPU-only PyTorch. Hygon records a HIPGraph through DTK. |
+| Capture and replay GPU operations | Hygon and MetaX wheels, NVIDIA, T-Head PPU and Moore Threads Native Host builds | Use [`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) with CPU-only PyTorch. Hygon records a HIPGraph through DTK. |
 | Reuse projection weights and apply positional embeddings | Huawei Ascend | Try [packed BF16 projections](docs/vendors/ascend/installation.md#packed-bf16-projection) and [rotary position embeddings](docs/vendors/ascend/installation.md#rotary-position-embedding). |
 
 ## Capabilities
@@ -70,6 +70,7 @@ See the [Compatibility Matrix](docs/reference/compatibility.md) for support and 
 | Iluvatar BI-V150 | FlagGems with native CoreX kernels | Eager | **Experimental** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
 | Cambricon MLU | FlagGems with native CNNL kernels | Validation results pending | **Experimental** | — |
 | Apple Silicon (MPS) | Metal / MPSGraph | Selected eager operators | **Experimental** | [MPS](docs/vendors/mps/installation.md) |
+| Biren | SUPA, suBLAS and suDNN Eager | Fifteen functional routes for Half, Float and BFloat16, including forward and backward for `sigmoid`, `tanh` and `silu` | **Experimental** | [Biren](docs/vendors/biren/installation.md) |
 
 **Status definitions:**
 
@@ -161,6 +162,7 @@ Native Host compiles the launch code for supported FlagGems kernels when you bui
 - [TsingMicro](docs/vendors/tsingmicro/installation.md)
 - [Iluvatar BI-V150](docs/vendors/iluvatar/installation.md)
 - [Apple Silicon (MPS)](docs/vendors/mps/installation.md)
+- [Biren](docs/vendors/biren/installation.md)
 
 ### Development
 

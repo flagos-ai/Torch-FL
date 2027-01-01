@@ -25,6 +25,7 @@ from ..compat import triton as _triton_compat
 from . import _streams
 from ._acl_graph import ACLGraph
 from ._cuda_graph import CUDAGraph
+from ._cuda_graph import graph
 from . import meta  # noqa: F401
 from ._cuda_graph import is_current_stream_capturing
 from ._streams import get_raw_stream
@@ -299,6 +300,16 @@ def memory_reserved(device=None):
     return _C._memory_reserved(device)
 
 
+def max_memory_allocated(device=None):
+    """Return the real peak tensor allocation in bytes for the device."""
+    return memory_stats(_device_index(device))["peak_allocated_bytes"]
+
+
+def max_memory_reserved(device=None):
+    """Return the real peak allocator reservation in bytes for the device."""
+    return memory_stats(_device_index(device))["peak_reserved_bytes"]
+
+
 def mem_get_info(device=None):
     """Return physical free and total device memory in bytes."""
     return _C._mem_get_info(_device_index(device))
@@ -324,16 +335,22 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon, MetaX and MUSA, the public constructor returns a ``torch.Stream`` backed
-    by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
+    On Biren, Hygon, MetaX and MUSA, the public constructor returns a
+    ``torch.Stream`` backed by the PrivateUse1 guard for use with APIs such as
+    ``Tensor.record_stream``.
     """
 
     def __new__(cls, device=None, priority=0, **kwargs):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "metax", "musa"}
-            and hasattr(_C, "_get_native_current_raw_stream")
+            and (
+                (
+                    _platform() in {"biren", "dcu", "metax", "musa"}
+                    and hasattr(_C, "_get_native_current_raw_stream")
+                )
+                or (_platform() == "bpu" and hasattr(_C, "_get_current_raw_stream"))
+            )
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
             # CUDA-derived facade cannot supply a PrivateUse1 c10 stream.
@@ -534,6 +551,43 @@ class _HostTimedEvent:
         return self.elapsed_time(end_event) * 1e6
 
 
+class _BpuEvent:
+    """Use the BPU guard's recorded point, not a host timestamp, for completion."""
+
+    def __init__(
+        self, enable_timing=False, blocking=False, interprocess=False, external=False
+    ):
+        del blocking, interprocess, external
+        self.enable_timing = enable_timing
+        self._native = torch.Event(device="flagos", enable_timing=enable_timing)
+        self._recorded = False
+
+    def record(self, stream=None):
+        self._recorded = False
+        self._native.record(current_stream() if stream is None else stream)
+        self._recorded = True
+
+    def wait(self, stream=None):
+        if self._recorded:
+            self._native.wait(current_stream() if stream is None else stream)
+
+    def synchronize(self):
+        if self._recorded:
+            self._native.synchronize()
+
+    def query(self):
+        # The public BPU facade has always reported False before first record.
+        return self._recorded and self._native.query()
+
+    def elapsed_time(self, end_event):
+        if not self._recorded or not end_event._recorded:
+            raise RuntimeError("elapsed_time called on an unrecorded event")
+        return self._native.elapsed_time(end_event._native)
+
+    def hardware_time(self, end_event):
+        return self.elapsed_time(end_event) * 1e6
+
+
 class Event(torch.cuda.Event):
     """A FlagOS event backed by the device runtime when available.
 
@@ -551,7 +605,7 @@ class Event(torch.cuda.Event):
         if platform == "cuda" and native_event:
             return torch.Event(device="flagos", enable_timing=enable_timing)
         if not _has_cuda_runtime():
-            if platform == "musa" and native_event:
+            if platform in {"biren", "musa"} and native_event:
                 return torch.Event(device="flagos", enable_timing=enable_timing)
             # One spelling of the host-clock fallback for the arms below, so they
             # differ only in which vendor class they try first.
@@ -576,6 +630,10 @@ class Event(torch.cuda.Event):
                     return obj
                 except RuntimeError:
                     return _HostTimedEvent(**host_timed)
+            if _platform() == "bpu":
+                obj = object.__new__(cls)
+                obj._event = _BpuEvent(**host_timed)
+                return obj
             if _platform() == "ascend":
                 try:
                     from torch_fl.accelerator.ascend.acl_stream import AclEvent
@@ -954,6 +1012,7 @@ __all__ = [
     "Stream",
     "Event",
     "CUDAGraph",
+    "graph",
     "ACLGraph",
     "current_stream",
     "set_stream",
@@ -963,6 +1022,8 @@ __all__ = [
     "memory_stats",
     "memory_allocated",
     "memory_reserved",
+    "max_memory_allocated",
+    "max_memory_reserved",
     "mem_get_info",
     "reset_peak_memory_stats",
     "get_device_properties",

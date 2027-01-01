@@ -32,9 +32,8 @@
 #include <cstdint>
 #include <optional>
 #include "device_boxing.h"
-#if defined(FLAGOS_NATIVE_HOSTS) && ( \
-    defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
-    defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR))
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS) || (defined(FLAGOS_NATIVE_HOSTS) && \
+    (defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR)))
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
 #endif
@@ -67,6 +66,12 @@
 #endif
 #if defined(USE_MPS)
 #include "backends/apple/mps_copy.h"
+#endif
+#if defined(USE_BPU)
+#include "backends/bpu/bpu_copy.h"
+#endif
+#if defined(FLAGOS_BIREN_KERNEL)
+#include "backends/biren/generated/biren_copy.h"
 #endif
 #if defined(FLAGOS_CAMBRICON_KERNEL)
 #include "backends/cambricon/cambricon_common.h"
@@ -106,7 +111,7 @@
 #if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
     !defined(USE_MUSA) && !defined(USE_DCU) && !defined(USE_BPU) && \
     !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_ILUVATAR) && \
-    !defined(USE_CAMBRICON)
+    !defined(USE_CAMBRICON) && !defined(USE_BIREN)
 #define FLAGOS_COPY_CUDA_ABI 1
 #else
 #define FLAGOS_COPY_CUDA_ABI 0
@@ -236,7 +241,9 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
       ((src_type == at::kFloat && dst_type == at::kDouble) ||
        (src_type == at::kDouble && dst_type == at::kFloat));
   if (!src.sizes().equals(dst.sizes())) return false;
-  if (!scale_cast &&
+  // Rotary embeddings cast the position vector before device multiplication.
+  const bool position_cast = src_type == at::kLong && dst_type == at::kFloat;
+  if (!scale_cast && !position_cast &&
       ((src_type != at::kFloat && src_type != at::kHalf && src_type != at::kBFloat16) ||
        (dst_type != at::kFloat && dst_type != at::kHalf && dst_type != at::kBFloat16))) return false;
 #endif
@@ -360,7 +367,9 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
 }
 
 at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
-#if defined(FLAGOS_GEMS_DEVICE_COPY) && defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(FLAGOS_GEMS_DEVICE_COPY) && ( \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)) || \
+    (defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)))
   if (tensors.size() != 2) return {};
   auto input = tensors.begin();
   const auto& first = *input++;
@@ -369,8 +378,15 @@ at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
   if (rank == 0 || rank != second.dim() || dim < -rank || dim >= rank ||
       !first.is_privateuseone() || first.device() != second.device() ||
       first.scalar_type() != second.scalar_type() ||
-      !GemsCopyType(first.scalar_type()) ||
-      (first.is_contiguous() && second.is_contiguous())) {
+      !GemsCopyType(first.scalar_type())) {
+    return {};
+  }
+#if defined(FLAGOS_ACCEL_METAX)
+  if (first.scalar_type() != at::kFloat && first.scalar_type() != at::kHalf &&
+      first.scalar_type() != at::kBFloat16) {
+#else
+  if (first.is_contiguous() && second.is_contiguous()) {
+#endif
     return {};
   }
   for (const auto* tensor : {&first, &second}) {
@@ -570,9 +586,19 @@ class BlockingCopyGuard {
   // for a D2H or D2D copy (the buffer being read), the destination for an H2D
   // one. It must outlive the guard, which is to say the whole copy.
   explicit BlockingCopyGuard(const at::Tensor& on_device) {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS) && (defined(USE_MACA) || defined(USE_DCU))
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during CUDA Graph capture");
+#endif
 #if defined(USE_ASCEND)
     TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
                 "Blocking copies are unavailable during ACLGraph capture");
+#elif defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during CoreX graph capture");
+#elif defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during MUSA Graph capture");
 #endif
     const auto device = on_device.device();
     if (device.is_privateuseone() && device.has_index()) {
@@ -653,6 +679,12 @@ class BlockingCopyGuard {
         ::StreamSynchronize(stream);
       }
     }
+#elif defined(USE_BPU)
+    // BPU device memory is host-mapped and Memcpy is a host memcpy. With
+    // FLAGOS_S600_ASYNC=1 a queued kernel may still be reading/writing the
+    // tensor, so wait for the current BPU stream before the blocking transfer.
+    // With async=0 this is a no-op.
+    ::flagos::bpu::s600::StreamSync("blocking_copy");
 #elif FLAGOS_COPY_CUDA_ABI
     // A CUDA-ABI platform with boxing OFF. The vendor runtime still shares its
     // streams with flagos, so a barrier is required -- but this wheel carries
@@ -720,6 +752,22 @@ void CheckedMemcpy(void* dst, const void* src, size_t nbytes, MemcpyKind kind) {
   if (nbytes == 0) {
     return;
   }
+#if defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  // CoreX can return from a pageable host copy before the legacy queue
+  // finishes writing. Nonblocking graph streams do not wait on that queue.
+  if (kind == MemcpyHostToDevice) {
+    int device = 0;
+    TORCH_CHECK(::GetDevice(&device) == Success, "CoreX copy device lookup failed");
+    const auto stream = ::GetCurrentStreamForDevice(device);
+    if (stream && stream != ::GetDefaultStreamForDevice(device)) {
+      TORCH_CHECK(::MemcpyAsync(dst, src, nbytes, kind, stream) == Success,
+                  "CoreX host-to-device copy failed");
+      TORCH_CHECK(::StreamSynchronize(stream) == Success,
+                  "CoreX host-to-device copy synchronization failed");
+      return;
+    }
+  }
+#endif
   TORCH_CHECK(
       Memcpy(dst, src, nbytes, kind) == Success,
       "flagos: device memcpy failed (",
@@ -888,6 +936,9 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   if (nbytes == 0) return;
 #if defined(USE_ASCEND)
   if (ascend::TryAsyncContiguousCopy(dst, src, nbytes)) return;
+#elif (defined(USE_MACA) || !defined(FLAGOS_NATIVE_HOSTS)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  if (c10::flagos::cuda_graph_capture_active() &&
+      TryAsyncContiguousCopy(dst, src, nbytes)) return;
 #elif defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
   if (TryAsyncContiguousCopy(dst, src, nbytes)) return;
 #endif
@@ -896,7 +947,10 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   // Put the copy between its producer and consumer on the tensor's stream.
   const c10::DeviceGuard guard(src.device());
   const auto stream = GetCurrentStreamForDevice(src.device().index());
-#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  c10::flagos::GetCachingAllocator()->retain_copy_during_capture(
+      src.device().index(), stream, src.storage(), dst.storage());
+#elif defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   RetainHygonGraphCopyStorage(src, dst);
 #endif
   TORCH_CHECK(
@@ -1010,7 +1064,8 @@ at::Tensor _copy_from(
       musa_ops::MudnnCopy(self, const_cast<at::Tensor&>(dst));
 #elif !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
     !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_KUNLUNXIN) && \
-    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON)
+    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON) && \
+    !defined(USE_BIREN)
       // CUDA platform without the boxing kernels. `DeviceBoxingGuard` does not
       // need them: it only rewrites a tensor's device metadata to CUDA, and the
       // kernel it makes reachable is ATen's native TensorIterator strided copy
@@ -1047,10 +1102,14 @@ at::Tensor _copy_from(
       const bool copied_on_device = mps::CopyStridedToDense(self, dst);
 #elif defined(USE_GCU)
       const bool copied_on_device = gcu::StridedCopy(dst, self);
+#elif defined(USE_BPU)
+      const bool copied_on_device = bpu::StridedCopy(dst, self);
 #elif defined(USE_KUNLUNXIN)
       const bool copied_on_device = kunlunxin::StridedCopy(dst, self);
 #elif defined(USE_ILUVATAR)
       const bool copied_on_device = TryGemsDeviceCopy(self, dst);
+#elif defined(FLAGOS_BIREN_KERNEL)
+      const bool copied_on_device = biren::TryCopy(self, dst);
 #elif defined(FLAGOS_CAMBRICON_KERNEL)
       const bool copied_on_device = cambricon::StridedCopy(dst, self) ||
           cambricon::DtypeCast(self, dst.scalar_type(), dst).defined();
@@ -1104,6 +1163,13 @@ at::Tensor _copy_from(
   }
 #endif
 
+  // A raw H2D copy uses the source byte count. Validate the broadcast before
+  // touching the destination, then let contiguous() pack the expanded view.
+  if (self.is_cpu() && dst.is_privateuseone() && !self.sizes().equals(dst.sizes())) {
+    return at::native::flagos::_copy_from(
+        self.expand(dst.sizes()), dst, non_blocking);
+  }
+
   // Cross-device copies: ensure contiguous src, then memcpy.
   // For non-contiguous dst, copy into a contiguous temp on dst's device,
   // then use the boxing path to scatter into dst with proper strides.
@@ -1156,7 +1222,7 @@ at::Tensor _copy_from(
           tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
-    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
+    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON) || defined(USE_BIREN)
       at::native::flagos::_copy_from(tmp, dst, false);
 #else
       // CUDA platform without the boxing kernels: there is no native CUDA copy
@@ -1202,7 +1268,7 @@ at::Tensor _copy_from(
           tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
-    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
+    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON) || defined(USE_BIREN)
       at::native::flagos::_copy_from(tmp, dst, false);
 #else
       // CUDA platform without the boxing kernels: as above, scatter through the
@@ -1423,8 +1489,18 @@ at::Tensor _to_copy(
     if (dtype != self.scalar_type()) {
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
-    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
+    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON) || defined(USE_BIREN)
       // Backends without the CUDA runtime use their device cast entry points.
+#ifdef FLAGOS_BIREN_KERNEL
+      if (device_index == self.get_device()) {
+        result = biren::DtypeCast(self_contig, dtype);
+      }
+#endif
+#ifdef USE_BPU
+      if (device_index == self.get_device()) {
+        result = bpu::DtypeCast(self_contig, dtype);
+      }
+#endif
 #ifdef USE_ASCEND
       // Ascend casts on-device via aclnnCast, avoiding the D2H->CPU->H2D
       // round-trip that dominated HF RMSNorm (two fp16<->fp32 casts per layer).
@@ -1579,6 +1655,14 @@ at::Tensor _to_copy(
       if (memory_format == c10::MemoryFormat::Preserve && src_contig.is_cpu() &&
           non_blocking && TryAsyncPinnedCopy(result, src_contig, nbytes, MemcpyHostToDevice)) {
         return result;
+      }
+#endif
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS) && (defined(USE_MACA) || defined(USE_DCU))
+      // Encode a CPU scalar as a kernel argument. A captured H2D memcpy
+      // would keep a pointer to a temporary host tensor after it is freed.
+      if (src.is_cpu() && src_contig.dim() == 0 &&
+          c10::flagos::cuda_graph_capture_active()) {
+        return result.fill_(src_contig.item());
       }
 #endif
       BlockingCopyGuard barrier(result);

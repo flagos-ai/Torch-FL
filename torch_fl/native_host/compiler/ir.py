@@ -554,6 +554,20 @@ def emit(
                     )
             elif op == "aten::list":
                 expr = a[0] + ".copy()"
+            elif op == "aten::insert" and str(ins[0].type()) in ("List[int]", "int[]"):
+                # TorchScript's generic list schema is not an ATen dispatcher
+                # schema. Match Python list.insert, including negative indices.
+                items, index, value = a
+                write("{", depth)
+                write(f"const int64_t size = {items}.size();", depth + 1)
+                write(
+                    f"const auto pos = {index} < 0 ? std::max<int64_t>(0, size + {index})"
+                    f" : std::min<int64_t>(size, {index});",
+                    depth + 1,
+                )
+                write(f"{items}.insert({items}.begin() + pos, {value});", depth + 1)
+                write("}", depth)
+                continue
             elif op == "aten::_set_item" and ins[0].type().kind() == "ListType":
                 expr = "SetItem(" + ", ".join(a) + ")"
             elif (

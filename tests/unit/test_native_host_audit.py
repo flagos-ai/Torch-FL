@@ -294,11 +294,12 @@ def test_native_indexed_reduction_admits_only_the_bound_kernel(tmp_path, monkeyp
 def test_hygon_flash_forward_binds_the_published_host(monkeypatch, native):
     from unittest.mock import Mock
 
-    provider = "flag_gems.runtime.backend._hygon.ops._flash_attention_forward"
     published = Mock(return_value=(Mock(),))
     compiled = Mock(return_value=(Mock(),))
     hosts = SimpleNamespace(resolve=Mock(return_value=compiled)) if native else None
-    monkeypatch.setitem(sys.modules, provider, SimpleNamespace(run=published))
+    monkeypatch.setitem(
+        sys.modules, "flag_gems", SimpleNamespace(_flash_attention_forward=published)
+    )
     monkeypatch.setitem(
         sys.modules, "torch_fl.native_host", SimpleNamespace(_hosts=hosts)
     )
@@ -333,6 +334,8 @@ def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     hosts.objects = {}
     hosts.padding_ranks = hosts.index_copy_ranks = {}
     hosts.gather_ranks = {}
+    hosts.nonzero_ranks = {}
+    hosts.index_ranks = {}
     hosts.index_add_ranks = {"2": "rank_two"}
     hosts.originals = {IndexAddFunction.__module__: provider}
     hosts.modules = {IndexAddFunction.__module__: compiled, "rank_two": rank_two}
@@ -362,6 +365,7 @@ def test_native_index_put_binds_only_staged_broadcast_signatures(monkeypatch):
     hosts.gather_ranks = hosts.padding_ranks = {}
     hosts.index_copy_ranks = hosts.index_add_ranks = {}
     hosts.scatter_ranks = hosts.scatter_add_ranks = {}
+    hosts.nonzero_ranks = hosts.index_ranks = {}
     hosts.index_put_ranks = {"3": "rank_three"}
     hosts.originals = {module: SimpleNamespace(IndexPutFunction=source)}
     hosts.modules = {
@@ -394,6 +398,8 @@ def test_native_scatter_binds_the_staged_rank(monkeypatch, module, family, rank)
     hosts = loader.Hosts.__new__(loader.Hosts)
     hosts.objects = {}
     hosts.gather_ranks = {}
+    hosts.nonzero_ranks = {}
+    hosts.index_ranks = {}
     hosts.padding_ranks = {}
     hosts.index_copy_ranks = {}
     hosts.index_add_ranks = {}

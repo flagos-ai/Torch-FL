@@ -1,0 +1,23 @@
+  elem::CheckDevice(self, "$op");
+  elem::CheckDtype(self, "$op");
+  TORCH_CHECK(self.dim() >= 2, "s600ops: tril expects rank >= 2");
+  const Tensor src = self.is_contiguous() ? self : self.contiguous();
+  Tensor out = at::empty(src.sizes(), src.options());
+  const int64_t rows = src.size(-2);
+  const int64_t cols = src.size(-1);
+  const int64_t plane = rows * cols;
+  const int64_t n = src.numel();
+  const bool flt = elem::IsFloatType(src.scalar_type());
+  const bool bl = elem::IsBoolType(src.scalar_type());
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t r = (i % plane) / cols;
+    const int64_t c = i % cols;
+    if (c <= r + diagonal) {
+      if (flt) elem::WriteD(out, i, elem::ReadD(src, i));
+      else if (bl) elem::WriteB(out, i, elem::ReadB(src, i));
+      else elem::WriteI(out, i, elem::ReadI(src, i));
+    } else {
+      elem::WriteZero(out, i);
+    }
+  }
+  return out;

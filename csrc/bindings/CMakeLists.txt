@@ -30,7 +30,7 @@ if(_flagos_is_cuda)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_BINDINGS=1)
 endif()
 
-if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_dcu))
+if(_flagos_is_dcu OR _flagos_is_metax OR (FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_musa OR _flagos_corex_graphs)))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
 endif()
 
@@ -78,6 +78,8 @@ elseif(FLAGOS_ACCELERATOR STREQUAL "kunlunxin")
   target_include_directories(${LIBRARY_NAME} PRIVATE "${XPU_ROOT}/include")
   target_link_directories(${LIBRARY_NAME} PRIVATE "${XPU_LIB_DIR}")
   target_link_libraries(${LIBRARY_NAME} PRIVATE xpurt)
+elseif(_flagos_is_biren)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_BIREN=1)
 elseif(FLAGOS_ACCELERATOR STREQUAL "cambricon")
   # module.cc's _get_cambricon_current_raw_stream is how Triton's mlu driver
   # learns which cnrt queue to launch on: it reads

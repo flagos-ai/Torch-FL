@@ -95,6 +95,20 @@ inline IluvatarScalar MakeIluvatarScalar(cudnnDataType_t type, double value) {
 
 } // namespace
 
+at::Tensor ZerosLikeKernelIluvatar(
+    const at::Tensor& self,
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory,
+    ::std::optional<at::MemoryFormat> memory_format) {
+  auto out = at::empty_like(self, dtype, layout, device, pin_memory, memory_format);
+  out.zero_();
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kIluvatar, ZerosLikeKernelIluvatar)
+
 at::Tensor PrivConvolutionKernelIluvatar(
     const at::Tensor& input,
     const at::Tensor& weight,
@@ -1157,7 +1171,11 @@ at::Tensor AddmmKernelIluvatar(
   const int64_t n = b.size(1);
   const int device = iluvatar::IluvatarDeviceIndex(a);
   cublasHandle_t handle = iluvatar::GetCublasHandle(device);
-  at::Tensor out = at::empty({m, n}, a.options());
+  // ixBLAS rounds scaled half products before the bias addition with a
+  // low-precision destination. Round only once after accumulation.
+  const bool widen = (a.scalar_type() == at::kHalf || a.scalar_type() == at::kBFloat16) &&
+      (!alpha.equal(1) || !beta.equal(1));
+  at::Tensor out = at::empty({m, n}, a.options().dtype(widen ? at::kFloat : a.scalar_type()));
   const ixblasDataType_t ab_type = iluvatar::ToBlasDataType(a.scalar_type());
   const ixblasDataType_t c_type = iluvatar::ToBlasDataType(out.scalar_type());
   const ixblasDataType_t compute_type =
@@ -1187,7 +1205,7 @@ at::Tensor AddmmKernelIluvatar(
         "cublasGemmEx");
     }
   iluvatar::IluvatarFinishMatrix(device);
-  return out;
+  return widen ? out.to(a.scalar_type()) : out;
 }
 
 REGISTER_IMPL_TO_DISPATCHER(AddmmFn, addmm_dispatcher, Backend::kIluvatar, AddmmKernelIluvatar)

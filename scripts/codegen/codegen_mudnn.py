@@ -1554,11 +1554,14 @@ T_LAYER_NORM = """\
   auto mean = at::empty(stat_shape, input_c.options());
   auto rstd = at::empty(stat_shape, input_c.options());
 
+  // weight/bias are moved onto input's device: an unmoved CPU one reaches mudnn
+  // through the raw-pointer wrapper as device memory (#524). The generated
+  // default is already on input's device, so this is a no-op for that case.
   auto w = weight.has_value() && weight.value().defined()
-      ? weight.value().contiguous()
+      ? weight.value().to(input_c.device()).contiguous()
       : at::ones(normalized_shape, input_c.options());
   auto b = bias.has_value() && bias.value().defined()
-      ? bias.value().contiguous()
+      ? bias.value().to(input_c.device()).contiguous()
       : at::zeros(normalized_shape, input_c.options());
 
   std::vector<int> axes;
@@ -1627,8 +1630,9 @@ T_LAYER_NORM_BWD = """\
   const int64_t ndim = input_c.dim();
   const int64_t naxes = static_cast<int64_t>(normalized_shape.size());
 
+  // See the forward above: an unmoved CPU weight would be read as device memory.
   auto w = weight.has_value() && weight.value().defined()
-      ? weight.value().contiguous()
+      ? weight.value().to(input_c.device()).contiguous()
       : at::ones(normalized_shape, input_c.options());
   auto d_input = at::empty(input_c.sizes(), input_c.options());
   auto d_weight = at::empty(normalized_shape, input_c.options());
@@ -3141,8 +3145,14 @@ std::optional<at::Scalar> HostFloatScalar(const at::Tensor& tensor,
                                          at::ScalarType compute_dtype) {
   const auto dtype = tensor.scalar_type();
   if (!tensor.is_privateuseone() || (dtype != at::kFloat && dtype != at::kBFloat16) ||
-      !other.is_cpu() || other.dim() != 0 || !other.is_floating_point() ||
+      !other.is_cpu() || other.dim() != 0 ||
       tensor.is_conj() || tensor.is_neg() || at::result_type(tensor, other) != dtype) {
+    return std::nullopt;
+  }
+  // Python integers are wrapped CPU Long tensors. Keep the scalar on the host
+  // through SetAlpha so the device launch can be recorded during capture.
+  if (!other.is_floating_point() &&
+      (other.scalar_type() != at::kLong || !other.unsafeGetTensorImpl()->is_wrapped_number())) {
     return std::nullopt;
   }
   // The Binary path would first convert the scalar to the compute dtype.

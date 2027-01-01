@@ -20,6 +20,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+import torch_fl
+from tests.integration.common._native_host import run_native_host_case
 from torch_fl._platform import build_info, detect_platform
 
 
@@ -61,9 +63,14 @@ def test_metax_tuner_graph_capability(monkeypatch, native_graph):
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() in {"cuda", "ppu", "dcu"} and build_info().native_hosts:
+    if detect_platform() in {"dcu", "metax"} or (
+        detect_platform() in {"cuda", "ppu", "musa", "iluvatar"}
+        and build_info().native_hosts
+    ):
         return torch.device("flagos", torch.flagos.current_device())
-    with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
+    with pytest.raises(
+        NotImplementedError, match="NVIDIA Native Host or T-Head Native Host"
+    ):
         torch.flagos.CUDAGraph()
     return None
 
@@ -71,6 +78,67 @@ def graph_device():
 @pytest.fixture
 def nvidia_graph_device(graph_device):
     return graph_device if detect_platform() == "cuda" else None
+
+
+@pytest.fixture
+def graph_lifetime_device(graph_device):
+    return graph_device if detect_platform() in {"cuda", "musa"} else None
+
+
+def _check_musa_wide_pointwise_capture():
+    torch_fl.native_host.require_native_enqueues()
+    device = torch.device("flagos", torch.flagos.current_device())
+    stream = torch.Stream(device=device)
+    graph = torch.flagos.CUDAGraph()
+    try:
+        with stream:
+            values = torch.zeros((9, 4096), dtype=torch.bfloat16, device=device)
+            updated = torch.ones_like(values)
+            torch.cos(values)
+            expected = torch.cos(updated).cpu()
+            stream.synchronize()
+            torch.flagos.empty_cache()
+            hits = torch.ops.flagos.native_source_typed_hits("aten::cos")
+            result = graph.capture(lambda: torch.cos(values))
+            assert torch.ops.flagos.native_source_typed_hits("aten::cos") > hits
+            values.copy_(updated)
+            graph.replay()
+        graph.reset()
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        assert not torch_fl.native_host.enqueue_origins()["python"]
+    finally:
+        graph.reset()
+
+
+@pytest.mark.anyplatform
+def test_musa_wide_pointwise_capture(pytestconfig):
+    if detect_platform() == "musa" and build_info().native_hosts:
+        run_native_host_case(_check_musa_wide_pointwise_capture, pytestconfig)
+
+
+@pytest.mark.anyplatform
+def test_cuda_graph_pool_isolates_temporary_storage(graph_device):
+    if graph_device is None:
+        return
+    expected = torch.arange(32, dtype=torch.bfloat16)
+    stream = torch.Stream(device=graph_device)
+    graph = torch.flagos.CUDAGraph()
+    with stream:
+        inputs = expected.to(graph_device)
+
+        def inference():
+            temporary = inputs + inputs
+            return temporary + inputs
+
+        inference()
+        stream.synchronize()
+        output = graph.capture(inference)
+        eager = expected.neg().to(graph_device)
+        graph.replay()
+
+    graph.reset()
+    torch.testing.assert_close(output.cpu(), expected * 3, rtol=0, atol=0)
+    torch.testing.assert_close(eager.cpu(), -expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
@@ -109,8 +177,8 @@ def test_cuda_graph_benchmarks_actual_replays(nvidia_graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_replay_and_allocator_lifetime(nvidia_graph_device):
-    graph_device = nvidia_graph_device
+def test_cuda_graph_replay_and_allocator_lifetime(graph_lifetime_device):
+    graph_device = graph_lifetime_device
     if graph_device is None:
         return
     expected = torch.arange(257, dtype=torch.float32)
@@ -149,8 +217,8 @@ def test_cuda_graph_replay_and_allocator_lifetime(nvidia_graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
-    graph_device = nvidia_graph_device
+def test_cuda_graph_aborts_and_can_capture_again(graph_lifetime_device):
+    graph_device = graph_lifetime_device
     if graph_device is None:
         return
     expected = torch.arange(64, dtype=torch.float32)
@@ -180,7 +248,11 @@ def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
         with pytest.raises(RuntimeError, match="generator state"):
             graph.capture(lambda: torch.rand_like(inputs))
         with pytest.raises(RuntimeError, match="generator state"):
-            graph.capture(lambda: torch.empty_like(inputs).random_())
+            graph.capture(lambda: torch.empty_like(inputs, dtype=torch.int32).random_())
+
+        if detect_platform() == "musa":
+            with pytest.raises(RuntimeError, match="Blocking copies.*MUSA Graph"):
+                graph.capture(inputs.cpu)
 
         with torch.library._scoped_library("cuda_graph_regression", "DEF") as library:
             library.define("cpu_only(Tensor tensor) -> Tensor")
@@ -195,8 +267,8 @@ def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_captures_joined_stream_allocations(nvidia_graph_device):
-    graph_device = nvidia_graph_device
+def test_cuda_graph_captures_joined_stream_allocations(graph_lifetime_device):
+    graph_device = graph_lifetime_device
     if graph_device is None:
         return
     expected = torch.arange(33, dtype=torch.float32)
@@ -231,7 +303,7 @@ def test_cuda_graph_captures_joined_stream_allocations(nvidia_graph_device):
 
 @pytest.mark.anyplatform
 def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
-    if graph_device is None:
+    if graph_device is None or not build_info().native_hosts:
         return
     expected = torch.arange(257, dtype=torch.float32)
     buffers = [expected.to(graph_device)]
@@ -318,3 +390,154 @@ def test_hygon_graph_replays_native_bf16_pointwise(pytestconfig):
         run_native_host_case(
             _check_hygon_graph_replays_native_bf16_pointwise, pytestconfig
         )
+
+
+@pytest.mark.anyplatform
+def test_graph_context_replays_and_recovers(graph_device):
+    if detect_platform() not in {"dcu", "metax"}:
+        return
+    assert torch.cuda.CUDAGraph is torch.flagos.CUDAGraph
+    stream = torch.Stream(device=graph_device)
+    original = torch.flagos.get_raw_stream(graph_device)
+    graph = torch.cuda.CUDAGraph()
+    a = torch.ones((16, 16), device=graph_device)
+    b = torch.ones_like(a)
+    with stream:
+        a @ b
+        stream.synchronize()
+    with pytest.raises(ValueError, match="abort"):
+        with torch.cuda.graph(graph, stream=stream):
+            raise ValueError("abort")
+    assert torch.flagos.get_raw_stream(graph_device) == original
+    assert not torch.cuda.is_current_stream_capturing()
+    with torch.cuda.graph(graph):
+        assert torch.cuda.is_current_stream_capturing()
+        result = a @ b
+    assert torch.flagos.get_raw_stream(graph_device) == original
+    for value in (2, 3):
+        a.fill_(value)
+        graph.replay()
+        torch.flagos.synchronize()
+        torch.testing.assert_close(result.cpu(), torch.full((16, 16), 16.0 * value))
+    graph.reset()
+
+
+@pytest.mark.anyplatform
+def test_metax_graph_replays_mutations_and_constant(graph_device):
+    if detect_platform() != "metax":
+        return
+    graph = torch.cuda.CUDAGraph()
+    source = torch.ones(16, device=graph_device)
+    output = torch.empty_like(source)
+    index = torch.tensor([0], device=graph_device)
+    cache = torch.zeros((1, 8, 4, 8), dtype=torch.float16, device=graph_device)
+    row = torch.ones_like(cache[:, :, :1, :])
+
+    def update():
+        output.copy_(source)
+        output.add_(1.0)
+        cache.zero_()
+        cache.index_copy_(2, index, row)
+        return torch.tensor(3.0, device=graph_device)
+
+    update()
+    with torch.cuda.graph(graph):
+        constant = update()
+    source.fill_(4)
+    row.fill_(2)
+    graph.replay()
+    graph.reset()
+    torch.testing.assert_close(output.cpu(), torch.full((16,), 5.0))
+    expected = torch.zeros(cache.shape, dtype=cache.dtype, device="cpu")
+    expected[:, :, 0, :] = 2
+    torch.testing.assert_close(cache.cpu(), expected)
+    assert constant.item() == 3.0
+
+
+@pytest.mark.anyplatform
+def test_metax_graph_replays_rotary_and_reduction(graph_device):
+    if detect_platform() != "metax" or build_info().native_hosts:
+        return
+    positions = torch.arange(8, device=graph_device, dtype=torch.int64).view(1, 1, 8)
+    graph = torch.cuda.CUDAGraph()
+
+    def decode():
+        values = positions.float()
+        pair = torch.cat((values, values.neg()), dim=-1)
+        return pair, pair.square().mean(dim=-1, keepdim=True)
+
+    decode()
+    with torch.cuda.graph(graph):
+        pair, mean = decode()
+    host = torch.arange(8, 16).view(1, 1, 8)
+    positions.copy_(host)
+    graph.replay()
+    graph.reset()
+    expected = torch.cat((host.float(), -host.float()), dim=-1)
+    torch.testing.assert_close(pair.cpu(), expected)
+    torch.testing.assert_close(mean.cpu(), expected.square().mean(dim=-1, keepdim=True))
+
+
+@pytest.mark.anyplatform
+def test_cuda_graph_orders_replays_on_alternating_streams(graph_device):
+    """The next replay consumes the previous replay's writes, not fresh inputs."""
+    if graph_device is None:
+        return
+    first, second = (torch.Stream(device=graph_device) for _ in range(2))
+    graph = torch.flagos.CUDAGraph()
+    expected = torch.arange(4096, dtype=torch.float32).reshape(2, -1)
+    calls = 0
+    with first:
+        left, right = (row.to(graph_device) for row in expected)
+        left.clone()
+        first.synchronize()
+
+        def swap():
+            nonlocal calls
+            calls += 1
+            assert torch.flagos.is_current_stream_capturing()
+            saved = left.clone()
+            left.copy_(right)
+            right.copy_(saved)
+
+        graph.capture(swap)
+        assert not torch.flagos.is_current_stream_capturing()
+
+    # No host or stream waits between replays. A single executable must keep
+    # its own writes ordered, even when its launch stream changes.
+    for stream in (first, second, first, second, first):
+        with stream:
+            graph.replay()
+    graph.reset()
+    assert calls == 1
+    torch.testing.assert_close(left.cpu(), expected[1], rtol=0, atol=0)
+    torch.testing.assert_close(right.cpu(), expected[0], rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_corex_graph_rejects_host_work_and_recovers(graph_device):
+    if graph_device is None or detect_platform() != "iluvatar":
+        return
+    graph = torch.flagos.CUDAGraph()
+    with pytest.raises(RuntimeError, match="non-default"):
+        graph.capture(lambda: None)
+    side = torch.Stream(device=graph_device)
+    expected = torch.arange(257, dtype=torch.float32)
+    with side:
+        source = expected.to(graph_device)
+        source.clone()
+        side.synchronize()
+        with pytest.raises(RuntimeError, match="Blocking copies"):
+            graph.capture(source.cpu)
+        assert not torch.flagos.is_current_stream_capturing()
+        with torch.library._scoped_library("corex_graph_regression", "DEF") as lib:
+            lib.define("cpu_only(Tensor tensor) -> Tensor")
+            lib.impl("cpu_only", lambda tensor: tensor.clone(), "CPU")
+            with pytest.raises(RuntimeError, match="CPU fallback.*CUDA Graph capture"):
+                graph.capture(lambda: torch.ops.corex_graph_regression.cpu_only(source))
+        assert not torch.flagos.is_current_stream_capturing()
+        result = graph.capture(source.clone)
+        source.copy_((expected + 1).to(graph_device))
+        graph.replay()
+    graph.reset()
+    torch.testing.assert_close(result.cpu(), expected + 1, rtol=0, atol=0)

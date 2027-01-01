@@ -263,13 +263,7 @@ class TestFlagGemsDtypeFallback:
 
     @pytest.mark.ascend
     def test_float32_keeps_the_configured_route(self, routes):
-        """The escape is dtype-keyed, and does not leak into float32.
-
-        The assertion is against the conf's own value rather than a literal
-        ``flagos_python`` so this stays meaningful if the conf is regenerated:
-        what must hold is that float32 keeps whatever route the conf chose,
-        while float64 does not.
-        """
+        """Float32 follows the installed dtype clauses, including zeros_like."""
         fp32 = routes["torch.float32"]
         for op in _FALLBACK_OPS:
             expected = routed_backend(op, dtype="Float")

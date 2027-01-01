@@ -266,22 +266,23 @@ def _register_compile_backend():
 
 
 def _register_bpu_compile_backend() -> None:
-    """Register torch.compile(backend="bpu") on a BPU build.
+    """Register the optional BPU graph backends.
 
-    The RDK BPU executes whole compiled graphs (a .hbm produced by hbdk4), not
-    individual operators, so it has no per-op kernels: eager ops reach
-    cpu_fallback and all acceleration comes through this backend. That is the
-    opposite of every other platform here, where the compile path is incidental
-    and the kernels do the work.
-
-    The optional integration runner reports import failures independently. A
-    board without the ONNX toolchain can still use its eager fallback.
+    Native S600 eager dispatch does not depend on either compile integration.
     """
     if _platform.build_info().platform != "bpu":
         raise RuntimeError("BPU compile backend requires a BPU build")
     from torch_fl.accelerator import bpu
 
     bpu.register()
+    # Self-developed S600 graph-compile prototype: backend="s600".
+    # It is additive and never replaces the hbdk4 "bpu" backend.
+    try:
+        from torch_fl.accelerator.bpu.s600_compile import register_s600_backend
+
+        register_s600_backend()
+    except Exception:  # pragma: no cover - prototype must not break bpu
+        pass
 
 
 _OPTIONAL_INTEGRATIONS = (
@@ -611,6 +612,21 @@ def _phase_ecosystem() -> None:
     from . import native_host
 
     native_host._activate()
+    if _platform.build_info().platform in {"dcu", "metax"}:
+        flagos._cuda_graph.install_cuda_graph_aliases(torch)
+
+    if _platform.build_info().platform == "bpu":
+        # Native eager dispatch needs the SDK even without compile integration.
+        from .accelerator.bpu.sdk_loader import ensure_s600_sdk
+
+        ensure_s600_sdk()
+        # Scale Q instead of the longer K to stay within the VPU bucket.
+        try:
+            from .accelerator.bpu.s600_sdpa import install as install_s600_sdpa
+
+            install_s600_sdpa()
+        except (ImportError, AttributeError):  # optional on older torch builds
+            pass
 
 
 def __getattr__(name: str):

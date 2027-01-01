@@ -206,13 +206,13 @@ jobs:
       hygon_native_host_seed_run: ${{ steps.hygon-seed.outputs.run_id }}
     steps:
       - name: Checkout trusted plan code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
           path: control
           persist-credentials: false
       - name: Checkout source data
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.resolve-checkout.outputs.repository }}
           ref: ${{ needs.resolve-checkout.outputs.ref }}
@@ -235,7 +235,7 @@ jobs:
           python control/.github/scripts/flagcicd_plan.py
           --ci --source source --output flagcicd-plan.json
       - name: Retain execution plan
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.detect.outputs.artifact_name }}
           path: flagcicd-plan.json
@@ -302,18 +302,18 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout trusted report code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - name: Download execution plan
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
           path: execution-plan
       - name: Download platform outcomes
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           pattern: flagcicd-platform-*
@@ -329,7 +329,7 @@ jobs:
           --directory platform-reports --output flagcicd-run-summary.json
       - name: Retain run summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flagcicd-run-summary-${{ github.run_attempt }}
           path: flagcicd-run-summary.json

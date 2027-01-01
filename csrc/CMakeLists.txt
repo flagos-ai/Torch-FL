@@ -620,7 +620,7 @@ if(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
 endif()
 
 set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUNTIME_LIB})
-if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_dcu))
+if(_flagos_is_dcu OR _flagos_is_metax OR (FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_musa OR _flagos_corex_graphs)))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
   target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
   install(FILES include/flagos_cuda_graph.h DESTINATION include)
@@ -833,10 +833,37 @@ elseif(_flagos_is_musa)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${MUDNN_LIB} ${MURAND_LIB})
   endif()
 elseif(_flagos_is_bpu)
-  # The operator layer (backends/bpu/bpu_oplib.cc) opens libdnn.so and
-  # libhbucp.so with dlopen rather than linking them: the board ships the
-  # libraries without headers, and a build host without them still links.
+  # The native operator layer (backends/bpu/s600_runtime.cc) dlopens
+  # libs600ops.so on first use; libbpu/libhbucp are linked through the runtime
+  # accelerator target. A build host without the board libraries still links.
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} ${CMAKE_DL_LIBS})
+elseif(_flagos_is_biren)
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} biren_runtime)
+  if(FLAGOS_BUILD_VENDOR)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_BIREN_KERNEL=1)
+    # sudnn_eager.h and sudnn_share.h live in separate component include dirs.
+    target_include_directories(${LIBRARY_NAME} PRIVATE
+        "${SUBLAS_INCLUDE_DIR}"
+        "${SUDNN_EAGER_INCLUDE_DIR}"
+        "${SULIB_INCLUDE_DIR}")
+    target_link_libraries(${LIBRARY_NAME} PRIVATE
+        "${SUBLAS_LIB}" "${SUDNN_EAGER_LIB}" "${SULIB_LIB}")
+    # suDNN's transitive libraries have no search path of their own. Use
+    # DT_RPATH so the SDK directories also resolve those dependencies.
+    target_link_options(${LIBRARY_NAME} PRIVATE "LINKER:--disable-new-dtags")
+    set(_biren_cast_src "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/biren/generated/biren_cast.su")
+    set(_biren_cast_obj "${CMAKE_CURRENT_BINARY_DIR}/biren_cast.o")
+    # BRCC must device-link the fat binary before the host linker sees the
+    # object. A compile-only (-c) object leaves __supa_fatbin unresolved.
+    add_custom_command(
+        OUTPUT "${_biren_cast_obj}"
+        COMMAND "${CMAKE_COMMAND}" -E env "SUPA_PATH=${SUPA_HOME}"
+                "${BIREN_BRCC}" -nostdlib -r -x supa -std=c++17 -O2 -fPIC
+                "-I${SUPA_HOME}/include" "${_biren_cast_src}" -o "${_biren_cast_obj}"
+        DEPENDS "${_biren_cast_src}" "${BIREN_BRCC}"
+        VERBATIM)
+    target_sources(${LIBRARY_NAME} PRIVATE "${_biren_cast_obj}")
+  endif()
 elseif(_flagos_is_cambricon)
   # Cambricon MLU is native and FlagGems-primary, with CNNL as the vendor slot:
   # aten/backends/cambricon/ will wrap CNNL directly over the cnrt runtime, so no

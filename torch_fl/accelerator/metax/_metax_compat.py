@@ -38,6 +38,7 @@ import ctypes
 import os
 import warnings
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from typing import Union
 
 import torch
@@ -132,17 +133,10 @@ def _query_metax_device_properties(mcruntime, device_index):
     props.shared_memory_per_block = get_attr(8)
     props.shared_memory_per_multiprocessor = get_attr(81)
 
-    # Major/minor from MetaX may not map to CUDA compute capability.
-    # Use reasonable defaults for MetaX GPUs.
-    raw_major = get_attr(21)
-    raw_minor = get_attr(22)
-    if raw_major > 100:
-        # MetaX returns non-standard values; use a sensible default
-        props.major = 8
-        props.minor = 0
-    else:
-        props.major = raw_major
-        props.minor = raw_minor
+    # mcDeviceAttributeComputeCapabilityMajor/Minor in mc_runtime_types.h.
+    # Attributes 21/22 are texture limits, not architecture identifiers.
+    props.major = get_attr(75)
+    props.minor = get_attr(76)
 
     # Get total memory. mcMemGetInfo reports the *current* device's memory, so
     # the query has to move the maca runtime to device_index first -- but it has
@@ -179,7 +173,7 @@ def _query_metax_device_properties(mcruntime, device_index):
         if have_previous:
             mcruntime.mcSetDevice(previous_device.value)
     if ret == 0:
-        props.total_memory = total_mem.value // (1024 * 1024)  # in MiB
+        props.total_memory = total_mem.value  # PyTorch reports bytes.
 
     return props
 
@@ -417,6 +411,95 @@ def is_metax_available():
     return _load_mcruntime(metax_path) is not None
 
 
+def _patch_extension_toolchain():
+    from ._jit_compat import install
+
+    return install(_find_metax_path())
+
+
+def _patch_memory_api(flagos):
+    """Expose real allocator statistics on CPU Torch's CUDA API facade."""
+    if getattr(getattr(torch, "version", None), "cuda", None) is not None:
+        return
+    names = (
+        "empty_cache",
+        "memory_allocated",
+        "memory_reserved",
+        "mem_get_info",
+        "max_memory_allocated",
+        "max_memory_reserved",
+        "reset_peak_memory_stats",
+    )
+    # Registration can precede initialization of the public allocator module.
+    if not all(
+        callable(getattr(flagos, name, None))
+        for name in (*names, "memory_stats", "_device_index")
+    ):
+        return
+
+    def index(device):
+        kind = (
+            device.partition(":")[0]
+            if isinstance(device, str)
+            else getattr(device, "type", None)
+        )
+        if kind is not None and kind not in {"cuda", "flagos"}:
+            raise ValueError("Expected a CUDA-ABI or flagos device")
+        return flagos._device_index(device)
+
+    def stats(device=None):
+        values = dict(flagos.memory_stats(index(device)))
+        aliases = {
+            "allocated_bytes": "allocated_bytes.all.current",
+            "reserved_bytes": "reserved_bytes.all.current",
+            "peak_allocated_bytes": "allocated_bytes.all.peak",
+            "peak_reserved_bytes": "reserved_bytes.all.peak",
+        }
+        for original, canonical in aliases.items():
+            if original in values:
+                values.setdefault(canonical, values[original])
+        return values
+
+    def with_device(provider):
+        def call(device=None):
+            return provider(index(device))
+
+        return call
+
+    for name in names:
+        provider = getattr(flagos, name)
+        function = provider if name == "empty_cache" else with_device(provider)
+        setattr(torch.cuda, name, function)
+        setattr(torch.cuda.memory, name, function)
+    torch.cuda.memory_stats = torch.cuda.memory.memory_stats = stats
+    return True
+
+
+def _select_pinned_triton_lowering():
+    """Keep the verified lowering baseline for the pinned MetaX compiler."""
+    if os.environ.get("TRITON_OVERRIDE_ARCH"):
+        return
+    for distribution in ("flagtree", "flagtree-metax"):
+        try:
+            installed = version(distribution)
+        except PackageNotFoundError:
+            continue
+        if installed in {"0.7.0.post2+metax3.6", "0.8.0rc1.post20261217+metax3.6"}:
+            break
+    else:
+        return
+    if any(
+        major * 10 + minor > 100
+        for major, minor in (
+            torch.cuda.get_device_capability(index)
+            for index in range(torch.cuda.device_count())
+        )
+    ):
+        # The pinned matmul lowering rejects capabilities above 100. Keep the
+        # device property and the cucc JIT target as reported by MACA.
+        os.environ["TRITON_OVERRIDE_ARCH"] = "sm80"
+
+
 def _patch_registered_device():
     """Bind device queries, events, streams and memory stats after registration."""
     flagos = getattr(torch, "flagos", None)
@@ -431,13 +514,6 @@ def _patch_registered_device():
         torch.cuda.Event = flagos.Event
     if getattr(flagos, "Stream", None) is not None:
         torch.cuda.Stream = flagos.Stream
-    # CPU PyTorch's CUDA StreamContext calls set_stream on entry and exit.
-    # Use the guard-backed setter for both the side stream and saved view.
-    if not hasattr(getattr(torch, "_C", None), "_cuda_setStream") and hasattr(
-        getattr(flagos, "_C", None), "_get_native_current_raw_stream"
-    ):
-        torch.cuda.set_stream = flagos.set_stream
-
     # Only the native guard can select streams without calling back into CUDA.
     if (
         not hasattr(getattr(torch, "_C", None), "_cuda_setStream")
@@ -446,6 +522,14 @@ def _patch_registered_device():
     ):
         torch.cuda.set_stream = flagos.set_stream
 
+    _select_pinned_triton_lowering()
+    _patch_extension_toolchain()
+    if getattr(getattr(torch, "version", None), "cuda", None) is not None:
+        return
+    if _patch_memory_api(flagos):
+        return
+
+    # A partially initialized runtime may expose only the statistics provider.
     memory_stats = getattr(flagos, "memory_stats", None)
     if memory_stats is not None:
 
@@ -491,7 +575,7 @@ def patch_torch_cuda_for_metax():
     - torch.cuda.get_device_properties: uses MetaX native API
     - torch.cuda.get_device_name: uses MetaX native API
     - torch.cuda._lazy_init: skips capability check
-    - torch.cuda.get_device_capability: returns sensible defaults
+    - torch.cuda.get_device_capability: uses native MACA attributes
 
     Must be called before importing flag_gems or other code that uses
     torch.cuda.get_device_properties.
@@ -549,7 +633,7 @@ def patch_torch_cuda_for_metax():
     def _patched_get_device_capability(
         device: Union[torch.device, int, str, None] = None,
     ):
-        """Get device capability from MetaX (returns sensible defaults)."""
+        """Return the MACA runtime compute capability."""
         props = _patched_get_device_properties(device)
         return (props.major, props.minor)
 

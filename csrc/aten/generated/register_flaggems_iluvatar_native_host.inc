@@ -5,3 +5,4 @@
 // Included only with FLAGOS_NATIVE_HOSTS; ordinary claims remain separate.
 
   m.impl("index_select", WrapperIndexSelect);
+  m.impl("index_select.out", WrapperIndexSelectOut);

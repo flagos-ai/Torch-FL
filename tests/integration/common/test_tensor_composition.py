@@ -120,6 +120,7 @@ def test_repeat_interleave_vector_counts_and_values(dtype, size):
 def test_repeat_interleave_crosses_tile_boundaries(known):
     counts = torch.arange(2051, dtype=torch.int64) % 4
     counts[1023:1026] = 0
+    counts[1026] = 4097
     expected = torch.repeat_interleave(counts)
     device = counts.to("flagos:0")
     actual = torch.repeat_interleave(
@@ -145,6 +146,48 @@ def test_strided_vector_indices(dtype):
         (x.index_select(0, i[:0]), ref.index_select(0, idx[:0])),
     ):
         assert actual.device == x.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("size", [1, 1025, 17096])
+def test_long_vector_factories_and_reductions(size):
+    host = torch.arange(size)
+    data = torch.arange(size, device="flagos:0")
+    ones = torch.ones_like(data)
+    zeros = torch.zeros(size, dtype=torch.long, device=data.device)
+    mask = data != ones
+    for actual, expected in (
+        (data, host),
+        (ones, torch.ones_like(host)),
+        (zeros, torch.zeros_like(host)),
+        (mask, host != 1),
+        (mask.any(), (host != 1).any()),
+        ((data != data).any(), torch.tensor(False)),
+        (data.max(), host.max()),
+        *zip(data.aminmax(), host.aminmax()),
+    ):
+        assert actual.device == data.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    view = data[1:]
+    assert view.zero_() is view
+    host[1:].zero_()
+    torch.testing.assert_close(data.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_long_vector_indexing_with_repeated_and_strided_keys():
+    host = torch.arange(35)
+    keys = torch.tensor([16, 0, 3, 0, 16, 0, 0, 0])
+    source = host.to("flagos:0")[1::2]
+    indices = keys.to(source.device)[::2]
+    expected = host[1::2][keys[::2]]
+    for actual in (
+        source.gather(-1, indices),
+        source.index_select(0, indices),
+        source[indices - source.numel()],
+    ):
+        assert actual.device == source.device
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
@@ -616,6 +659,34 @@ def test_nonzero_resolves_grid_for_expanded_mask():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("inplace", [False, True])
+def test_index_add_reads_logical_strides(inplace):
+    device = torch.device("flagos:0")
+    destination = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    source = (torch.arange(16, dtype=torch.float32) + 1).reshape(4, 4)
+    index = torch.tensor([0, 97, 2, 97, 0, 97, 1, 97], dtype=torch.int64)
+    dest_view, source_view, index_view = destination.T, source.T, index[::2]
+    expected = dest_view.index_add(0, index_view, source_view, alpha=2)
+
+    actual_dest = destination.to(device).as_strided(dest_view.shape, dest_view.stride())
+    actual_source = source.to(device).as_strided(
+        source_view.shape, source_view.stride()
+    )
+    actual_index = index.to(device).as_strided(index_view.shape, index_view.stride())
+    if inplace:
+        result = actual_dest.index_add_(0, actual_index, actual_source, alpha=2)
+        assert result is actual_dest
+        assert result.stride() == dest_view.stride()
+    else:
+        result = actual_dest.index_add(0, actual_index, actual_source, alpha=2)
+        torch.testing.assert_close(actual_dest.cpu(), dest_view, rtol=0, atol=0)
+
+    assert result.device == device
+    assert result.dtype == dest_view.dtype
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_tensor_equality_preserves_dtype_semantics(dtype):
     nan, inf = float("nan"), float("inf")
@@ -1003,6 +1074,8 @@ def test_bmm_preserves_strided_operands_and_out():
         pytest.param((0, 5, 7), (1, 4, 7), "forced", id="empty-batch"),
         pytest.param((2, 0, 7), (2, 4, 7), "forced", id="empty-points"),
         pytest.param((2, 5, 0), (2, 4, 0), "forced", id="empty-features"),
+        pytest.param((2, 1, 5, 0), (1, 3, 4, 0), "default", id="empty-broadcast"),
+        pytest.param((2, 5, 7), (1, 0, 7), "disabled", id="empty-right"),
     ],
 )
 def test_cdist_batched_compute_modes(lhs_shape, rhs_shape, mode):
@@ -1639,6 +1712,57 @@ def test_small_mm_reuses_shape_bucket(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("variant", ["functional", "out", "inplace", "scalar"])
+def test_double_division_strided(variant):
+    host = torch.tensor([[1.0, -0.0, 3.0], [-1e-200, 5.0, 1e200]], dtype=torch.double).T
+    divisor = torch.tensor([8.0, -3.0], dtype=torch.double)
+    x = host.to("flagos:0")
+    y = divisor.to(x.device)
+    if variant == "out":
+        storage = torch.ones(3, 4, device=x.device, dtype=x.dtype)
+        out = storage[:, ::2]
+        result = torch.div(x, y, out=out)
+        assert result is out
+        torch.testing.assert_close(storage.cpu()[:, 1::2], torch.ones_like(host))
+    elif variant == "inplace":
+        result = x.div_(y)
+        assert result is x
+    elif variant == "scalar":
+        result = torch.div(x, -3.0)
+    else:
+        result = torch.div(x, y)
+    expected = host / (-3.0 if variant == "scalar" else divisor)
+    assert result.device == x.device
+    actual = result.cpu()
+    torch.testing.assert_close(actual, expected, rtol=1e-15, atol=0)
+    torch.testing.assert_close(actual.signbit(), expected.signbit())
+
+
+@pytest.mark.anyplatform
+def test_double_division_resizes_output():
+    lhs = torch.tensor([[1.0], [0.0], [float("inf")]], dtype=torch.double)
+    rhs = torch.tensor([-0.0, 8.0, float("inf"), float("nan")], dtype=torch.double)
+    out = torch.empty(0, device="flagos:0", dtype=lhs.dtype)
+    assert torch.div(lhs.to(out.device), rhs.to(out.device), out=out) is out
+    torch.testing.assert_close(out.cpu(), lhs / rhs, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("inplace", [False, True])
+def test_double_reciprocal_strided(inplace):
+    host = torch.tensor(
+        [8.0, 3.0, -0.0, 1e-250, -1e200, float("inf")], dtype=torch.double
+    ).reshape(2, 3)
+    source = host.to("flagos:0").T
+    result = source.reciprocal_() if inplace else source.reciprocal()
+    assert result.device == source.device
+    assert (result is source) == inplace
+    expected = host.T.reciprocal()
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-15, atol=0)
+    torch.testing.assert_close(result.cpu().signbit(), expected.signbit())
+
+
+@pytest.mark.anyplatform
 def test_reciprocal_preserves_float32_values():
     host = torch.linspace(0.1, 3.1, 257, dtype=torch.float32)
     source = host.to("flagos:0")
@@ -1710,3 +1834,70 @@ def test_round_out_writes_only_to_the_destination_view():
     assert torch.round(device.as_strided((4, 4), (2, 8), 1), out=resized) is resized
     assert resized.device == device.device
     torch.testing.assert_close(resized.cpu(), resized_reference, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_attention_feed_forward_block():
+    generator = torch.Generator().manual_seed(2026)
+    shapes = (
+        (8, 16),
+        (16,),
+        (16, 16),
+        (16, 16),
+        (16, 16),
+        (16, 32),
+        (32,),
+        (32, 16),
+    )
+    inputs = tuple(
+        torch.randint(-8, 9, shape, generator=generator).float() / 32
+        for shape in shapes
+    )
+
+    def forward(x, bias, wq, wk, wv, up, hidden_bias, down):
+        q = torch.addmm(bias, x, wq)
+        k = torch.addmm(bias, x, wk)
+        v = torch.addmm(bias, x, wv)
+        scores = torch.mm(q, k.T) * 0.25
+        context = torch.mm(torch.softmax(scores, dim=-1), v)
+        h = torch.layer_norm(x + context, (16,))
+        z = torch.nn.functional.gelu(torch.addmm(hidden_bias, h, up))
+        return h + torch.addmm(bias, z, down)
+
+    expected = forward(*inputs)
+    actual = forward(*(tensor.to("flagos:0") for tensor in inputs))
+
+    assert actual.device == torch.device("flagos:0")
+    assert actual.dtype == torch.float32
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=3e-5, atol=3e-5)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "operation", [torch.sigmoid, torch.tanh, F.silu], ids=["sigmoid", "tanh", "silu"]
+)
+def test_activation_functions_match_cpu(operation):
+    host = torch.tensor(
+        [[-8.0, -2.5, -0.125, -0.0], [0.0, 0.125, 2.5, 8.0]], dtype=torch.float32
+    )
+    host.requires_grad_()
+    source = host.detach().to("flagos:0").requires_grad_()
+    expected = operation(host)
+    actual = operation(source)
+
+    assert actual.device == source.device
+    assert actual.dtype == expected.dtype == host.dtype
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(source.detach().cpu(), host.detach(), rtol=0, atol=0)
+
+    upstream = torch.tensor(
+        [[-1.5, 0.25, 3.0, -0.5], [0.75, -2.0, 1.25, 4.0]], dtype=torch.float32
+    )
+    (expected_grad,) = torch.autograd.grad(expected, host, upstream)
+    (actual_grad,) = torch.autograd.grad(actual, source, upstream.to(source.device))
+    assert actual_grad.device == source.device
+    assert actual_grad.dtype == expected_grad.dtype == torch.float32
+    assert actual_grad.shape == expected_grad.shape == host.shape
+    torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=1e-5, atol=1e-6)
