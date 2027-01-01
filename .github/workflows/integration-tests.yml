@@ -743,7 +743,7 @@ jobs:
 
       - name: Publish the T-Head profiler cache
         if: ${{ !cancelled() && steps.thead-profiler-cache-ready.outputs.path != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -795,7 +795,7 @@ jobs:
 
       - name: Save Hygon Native Host cache
         if: ${{ !cancelled() && steps.hygon-cache-ready.outputs.path != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -845,7 +845,7 @@ jobs:
       - name: Retain pytest reports
         id: retain-pytest-reports
         if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -857,7 +857,7 @@ jobs:
 
       - name: Retry pytest report upload
         if: ${{ !cancelled() && steps.retain-pytest-reports.outcome == 'failure' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
         with:
           name: pytest-${{ inputs.platform }}-${{ github.run_attempt }}
@@ -887,7 +887,7 @@ jobs:
 
       - name: Retain Python coverage
         if: ${{ !cancelled() && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome != 'skipped' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -903,7 +903,7 @@ jobs:
               (steps.integration-tests.outcome != 'skipped' ||
                (env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.build.outcome != 'skipped')) &&
               contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/torch-fl-native-host-evidence/
@@ -1000,7 +1000,7 @@ jobs:
 
       - name: Retain the Ascend wheel compiler cache for retries
         if: ${{ !cancelled() && steps.ascend-cache-seal.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1053,7 +1053,7 @@ jobs:
           --output "flagcicd-platform-${REPORT_PLATFORM}.json"
       - name: Retain platform outcome
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flagcicd-platform-${{ inputs.platform }}-${{ github.run_attempt }}
           path: flagcicd-platform-${{ inputs.platform }}.json
