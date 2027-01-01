@@ -714,6 +714,9 @@ CUDA_ABI_TRITON_GAPS = {
         "_fused_moving_avg_obs_fq_helper",
         "_fused_rms_norm",
         "_fused_rms_norm_backward",
+        # The published host calls torch.linalg.eigvals on the input and
+        # re-enters this dispatch key. Hygon has no independent eig route.
+        "_linalg_eigvals",
         "_native_batch_norm_legit",
         "_native_batch_norm_legit.no_stats",
         "_native_batch_norm_legit.no_stats_out",
@@ -2758,8 +2761,15 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "erf",
             "i0",
             "i0.out",
+            # Use the published rank-specialized hosts for duplicate updates
+            # and their gradients. The ATen out overload needs CPU fallback.
+            "index_add",
+            "index_add_",
             "log",
             "log2",
+            # The generated stable reduction validates empty dimension lists
+            # before the native pointwise host can reject the output shape.
+            "logsumexp",
             "maximum.out",
             "minimum.out",
             "native_dropout_backward",
@@ -4384,6 +4394,12 @@ def render_native_host_config(
 ) -> str:
     """Render the configuration staged as backends_<platform>.conf in a wheel."""
     routes = native_host_routes(platform, base)
+    if vendor_kernels and platform == "kunlunxin":
+        # parse_conf reads base routes only. Restore the measured dtype
+        # clauses when staging the wheel that also registers XDNN kernels.
+        for op, clause in KUNLUNXIN_DTYPE_ROUTES.items():
+            if routes.get(op) == "flaggems":
+                routes[op] = f"flaggems; {clause}"
     if vendor_kernels and platform == "metax":
         routes["cat"] = "metax"
     if vendor_kernels and platform == "cambricon":

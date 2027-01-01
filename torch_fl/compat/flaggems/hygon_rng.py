@@ -43,7 +43,10 @@ def _philox_words(seed, index, counter, domain):
     low = index.to(tl.uint32)
     high = (index >> 32).to(tl.uint32)
     zeros = tl.full(index.shape, 0, tl.uint32)
-    return tl.philox(seed.to(tl.uint64), low, high, zeros + counter, zeros + domain)
+    # The JIT can specialize a scalar equal to one as a Python integer.
+    return tl.philox(
+        tl.cast(seed, tl.uint64), low, high, zeros + counter, zeros + domain
+    )
 
 
 @triton.jit
@@ -232,10 +235,8 @@ def poisson(rate, generator=None):
         raise RuntimeError("poisson rates must be finite and nonnegative")
     with torch.flagos.device(rate.device):
         if generator is not None:
-            seed = _seed(rate.device, generator)
-            generator = torch.Generator(device=f"cuda:{rate.device.index}").manual_seed(
-                seed
-            )
+            # FlagGems reads and advances a private pair of Philox words.
+            generator = _CudaPhiloxGenerator(_seed(rate.device, generator))
         return flag_gems.poisson(rate, generator=generator)
 
 

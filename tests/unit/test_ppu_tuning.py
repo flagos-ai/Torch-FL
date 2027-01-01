@@ -66,3 +66,55 @@ def test_small_mm_keeps_unrecognized_and_insufficient_spaces(tuner):
     for cfg in (tile(16, 64, 64), SimpleNamespace(kwargs={})):
         configs = [cfg, cfg, tile(64, 64, 64)]
         assert tuner.prune_configs({"eligible": configs}) is configs
+
+
+@pytest.mark.parametrize("depth", [33, 63, 64, 65])
+def test_allocator_mm_covers_entire_reduction_bucket(tuner, depth):
+    tuner.nargs = dict(M=32, N=16, K=depth)
+    configs = [tile(32, 32, 32), tile(64, 64, 64), tile(64, 64, 128)]
+    result = tuner.prune_configs({"eligible": configs})
+    assert result == (configs[1:] if depth <= 64 else configs)
+    if depth <= 64:
+        configs[-1] = tile(64, 64, 32)
+        assert tuner.prune_configs({"eligible": configs}) is configs
+
+
+@pytest.mark.parametrize("size", [16, 32, 33])
+def test_bmm_keeps_only_published_single_tile(tuner, size):
+    tuner.__name__ = "bmm_kernel"
+    tuner.nargs = dict(M=size, N=size, K=size)
+    eligible = [tile(32, 32, 32), tile(64, 32, 32), tile(128, 32, 32)]
+    assert tuner.prune_configs({"eligible": eligible}) is eligible
+    small = SimpleNamespace(kwargs=dict(TILE_M=32, TILE_N=32, TILE_K=32))
+    eligible.append(small)
+    result = tuner.prune_configs({"eligible": eligible})
+    assert result == ([small] if size <= 32 else eligible)
+
+
+@pytest.mark.parametrize("bmm", [False, True])
+@pytest.mark.parametrize("shape", [(64, 32, 128), (33, 17, 97), (64, 64, 128)])
+def test_bounded_matrix_search_preserves_eligible_order(tuner, bmm, shape):
+    tuner.nargs = dict(zip("MNK", shape))
+    if bmm:
+        tuner.__name__ = "bmm_kernel"
+        configs = [
+            SimpleNamespace(kwargs=dict(TILE_M=m, TILE_N=n, TILE_K=32))
+            for m, n in [(32, 32), (64, 32), (64, 64), (128, 32)]
+        ]
+        expected = [configs[1 if shape[1] <= 32 else 2]]
+    else:
+        configs = [
+            tile(32, 64, 128),
+            tile(64, 64, 64),
+            tile(128, 128, 128),
+            tile(64, 64, 128),
+            tile(64, 64, 128),
+        ]
+        expected = configs[-2:]
+    assert tuner.prune_configs({"eligible": configs, "IS_FP64": False}) == expected
+    for fp64 in (True, None):
+        assert tuner.prune_configs({"eligible": configs, "IS_FP64": fp64}) is configs
+    for axis, size in zip("MNK", (65, 65, 129)):
+        tuner.nargs = dict(zip("MNK", shape))
+        tuner.nargs[axis] = size
+        assert tuner.prune_configs({"eligible": configs, "IS_FP64": False}) is configs

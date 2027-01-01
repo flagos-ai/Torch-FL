@@ -153,10 +153,9 @@ inline cudaStream_t IluvatarCurrentStream(int device) {
 // queued on the same stream. Cheap in the steady state because the previous op
 // already drained.
 inline void IluvatarSynchronizeStream(int device) {
-  cudaStream_t stream = IluvatarCurrentStream(device);
-  if (stream != nullptr) {
-    cudaStreamSynchronize(stream);
-  }
+  const auto stream = GetCurrentStreamForDevice(device);
+  TORCH_CHECK(stream && StreamSynchronize(stream) == Success,
+              "Iluvatar stream synchronization failed on device ", device);
 }
 
 inline void IluvatarFinishMatrix(int device) {

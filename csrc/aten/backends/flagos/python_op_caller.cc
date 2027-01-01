@@ -478,6 +478,7 @@ py::object OptionalDtypeToPython(std::optional<at::ScalarType> dtype) {
     case at::ScalarType::Half:         return torch_mod.attr("float16");
     case at::ScalarType::BFloat16:     return torch_mod.attr("bfloat16");
     case at::ScalarType::Int:          return torch_mod.attr("int32");
+    case at::ScalarType::UInt32:       return torch_mod.attr("uint32");
     case at::ScalarType::Long:         return torch_mod.attr("int64");
     case at::ScalarType::Short:        return torch_mod.attr("int16");
     case at::ScalarType::Byte:         return torch_mod.attr("uint8");

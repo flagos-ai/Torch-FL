@@ -143,6 +143,35 @@ class _CudaPhiloxGenerator:
         return self._seed
 
 
+def _get_flagos_generator_state(idx, generator):
+    """Checkpoint native draws and FlagGems without changing its Philox ABI."""
+    state = generator.get_state()
+    if not isinstance(generator, _CudaPhiloxGenerator):
+        return state
+    from torch_fl.flagos import random
+
+    return torch.cat((random.get_rng_state(idx), state))
+
+
+def _set_flagos_generator_state(idx, generator, state):
+    if not isinstance(generator, _CudaPhiloxGenerator):
+        generator.set_state(state)
+        return
+    from torch_fl.flagos import random
+
+    # CPUGeneratorImpl reads from the start of storage. The Philox words
+    # also need an aligned offset, including in older two-word snapshots.
+    if state.storage_offset() or not state.is_contiguous():
+        state = state.clone(memory_format=torch.contiguous_format)
+    if state.nbytes == 16:
+        generator.set_state(state)
+        return
+    if state.dtype != torch.uint8 or state.device.type != "cpu" or state.ndim != 1:
+        raise ValueError("Expected a one-dimensional CPU byte tensor for RNG state")
+    random.set_rng_state(state[:-16], idx)
+    generator.set_state(state[-16:])
+
+
 def _get_cuda_generator(idx):
     """Lazily build one CUDA generator per device (the flaggems RNG source).
 
@@ -727,6 +756,7 @@ def patch_torch_cuda_for_flagos():
         _flagos is not None
         and torch.version.cuda is None
         and hasattr(_C, "_is_current_cuda_stream_capturing")
+        and hasattr(_flagos, "is_current_stream_capturing")
     ):
         torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
 
@@ -947,11 +977,11 @@ def patch_torch_cuda_for_flagos():
 
         def _flagos_get_rng_state(device="flagos"):
             idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
-            return _get_cuda_generator(idx).get_state()
+            return _get_flagos_generator_state(idx, _get_cuda_generator(idx))
 
         def _flagos_set_rng_state(state, device="flagos"):
             idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
-            _get_cuda_generator(idx).set_state(state)
+            _set_flagos_generator_state(idx, _get_cuda_generator(idx), state)
 
         _flagos.manual_seed = _flagos_manual_seed
         _flagos.manual_seed_all = _flagos_manual_seed_all

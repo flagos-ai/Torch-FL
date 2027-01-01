@@ -417,9 +417,12 @@ def test_kunlunxin_measured_set_is_a_measured_subset_of_the_ceiling():
     assert measured <= g.flaggems_python_ops_for("kunlunxin")
     dual_routes = measured & g.vendor_native_ops("kunlunxin")
     assert dual_routes == g.KUNLUNXIN_DTYPE_ROUTES.keys()
-    conf = (g.CONF_DIR / "backends_kunlunxin.conf").read_text()
+    path = g.CONF_DIR / "backends_kunlunxin.conf"
+    conf = path.read_text()
+    staged = g.render_native_host_config("kunlunxin", g.parse_conf(path))
     for op in dual_routes:
         assert f"{op} = flaggems; {g.KUNLUNXIN_DTYPE_ROUTES[op]}  # kunlunxin\n" in conf
+        assert f"{op} = flaggems; {g.KUNLUNXIN_DTYPE_ROUTES[op]}\n" in staged
     assert "kunlunxin" not in g.FLAGGEMS_PYTHON_PLATFORMS
     assert g.native_measured_python_ops("kunlunxin") == measured
 
@@ -630,6 +633,12 @@ def test_every_platform_covers_the_same_op_set():
     assert len(set(op_sets.values())) == 1, {
         platform: len(ops) for platform, ops in op_sets.items()
     }
+
+
+def test_hygon_eigvals_avoids_recursive_dispatch():
+    ordinary = g.build_all(CONF_DIR)["hygon"][1]
+    native = g.native_host_routes("hygon", ordinary)
+    assert ordinary["_linalg_eigvals"] == native["_linalg_eigvals"] == "none"
 
 
 def test_hygon_reference_routes_are_staged_with_native_hosts():

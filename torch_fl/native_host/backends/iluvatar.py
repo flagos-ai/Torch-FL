@@ -10,6 +10,15 @@ from ..backend import BackendConfig, BackendInterface, BuildOptions, LauncherOpt
 
 
 class Backend(BackendInterface):
+    # The published CoreX tuner includes this candidate. Match its source
+    # and launch parameters before bypassing Python benchmarking.
+    eager_kernel_configs = {
+        (
+            "log_softmax_backward_kernel",
+            "246042ef7028ba07aa6535d752a3a98a4308cf09a7c2e27baf666b113b3388f7",
+        ): dict(BLOCK_M=16, BLOCK_N=512, num_warps=8, num_stages=2, num_ctas=1),
+    }
+
     config = BackendConfig(
         vendor="iluvatar",
         compiler_backend="corex",

@@ -82,7 +82,6 @@ def fill_low_precision_uniform(samples, levels):
             samples, dtype=torch.float32 if widen else samples.dtype
         )
         draw = _hosts.resolve(randint_kernel) if _hosts is not None else randint_kernel
-        scale = _hosts.resolve(_launch_scalar) if _hosts is not None else _launch_scalar
         # Keep the published rand/randint reservation of one counter per group of four samples.
         seed, offset = philox_backend_seed_offset(triton.cdiv(count, 4))
         draw[(triton.cdiv(count, block * 4),)](
@@ -90,8 +89,17 @@ def fill_low_precision_uniform(samples, levels):
         )
         # A power-of-two modulus is unbiased. Both the integers and their
         # scaled values are exactly representable in the destination type.
+        if _hosts is not None and _build_config.ACCELERATOR in (
+            "metax",
+            "mthreads",
+            "thead",
+        ):
+            # These native hosts can divide by a power of two directly. The
+            # published scalar multiply requires a Python tuning launch.
+            return torch.div(integers, float(levels), out=samples)
         # Both buffers are flat device tensors. Launch directly because PPU's
         # public multiply rejects the FlagOS device alias.
+        scale = _hosts.resolve(_launch_scalar) if _hosts is not None else _launch_scalar
         scale(integers, 1.0 / levels, samples, samples.dtype)
     return samples
 

@@ -45,6 +45,10 @@
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
 #include <ATen/MemoryOverlap.h>
+#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)
+#include <ATen/InferSize.h>
+#include <ATen/native/BinaryOps.h>
+#endif
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/logsumexp_native.h>
@@ -619,25 +623,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> HygonBatchNorm(
     running_var->copy_(parameters[3]);
   }
   return {output, outputs[1], outputs[2]};
-}
-
-std::tuple<at::Tensor&, at::Tensor&> HygonAminmaxOut(
-    const at::Tensor& self, std::optional<int64_t> dim, bool keepdim,
-    at::Tensor& min, at::Tensor& max) {
-  TORCH_CHECK(min.device() == self.device() && max.device() == self.device(),
-              "aminmax(): output devices must match the input");
-  TORCH_CHECK(min.scalar_type() == self.scalar_type() && max.scalar_type() == self.scalar_type(),
-              "aminmax(): output dtypes must match the input");
-  at::assert_no_internal_overlap(min);
-  at::assert_no_internal_overlap(max);
-  at::assert_no_overlap(min, max);
-
-  const auto [minimum, maximum] = at::aminmax(self, dim, keepdim);
-  at::native::resize_output(min, minimum.sizes());
-  at::native::resize_output(max, maximum.sizes());
-  min.copy_(minimum);
-  max.copy_(maximum);
-  return {min, max};
 }
 
 at::Scalar HygonIndexFillValue(const at::Scalar& value, at::ScalarType dtype) {
@@ -1826,7 +1811,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif
 #endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
-  m.impl("aminmax.out", HygonAminmaxOut);
   m.impl("conj_physical.out", HygonConjPhysicalOut);
   m.impl("scatter_add.out", HygonScatterAddOut);
   m.impl("native_batch_norm", HygonBatchNorm);

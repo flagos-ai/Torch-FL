@@ -90,6 +90,8 @@ FLAGGEMS_ROUTING_CALLS = {
     "any": "torch.any(a)",
     "amax": "torch.amax(a, 1)",
     "amin": "torch.amin(a, 1)",
+    "argmax": "torch.argmax(a, 1)",
+    "argmin": "torch.argmin(a, 1)",
     "min.dim": "torch.min(a, 1)",
     "sub.Tensor": "a - b",
     "pow.Tensor_Tensor": "a ** b",
@@ -182,13 +184,10 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # ACLNN for nll_loss_backward before the ordinary configuration did.
     "ascend": 213,
     "ascend_native_host": 185,
-    # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
-    # claim carries every dtype through the prelude, so the key cannot box), and
-    # left this count at the pre-reroute 452. The hygon lane reported the two it
-    # had gained as `assert 454 == 452`.
-    "dcu": 466,
-    # The staged Hygon Native Host wheel has 476 FlagGems base routes.
-    "dcu_native_host": 473,
+    # Both Hygon wheels exclude the recursive _linalg_eigvals host.
+    # Native Host stages seven additional pointwise and out routes.
+    "dcu": 465,
+    "dcu_native_host": 472,
     # Isolated full-model precision checks restore SiLU to FlagGems.
     "gcu": 249,
     # The iluvatar lane's landing: the conf routes 583 ops to FlagGems, thirteen
@@ -229,7 +228,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     "ppu": 590,
     "ppu_native_host": 596,
     "nvidia": 555,
-    "nvidia_native_host": 571,
+    "nvidia_native_host": 574,
     # The sparse TsingMicro config also spells two aliases `flagos_python`.
     "tsingmicro": 63,
 }

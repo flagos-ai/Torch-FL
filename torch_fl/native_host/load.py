@@ -119,6 +119,10 @@ _POWER_OF_TWO_HEURISTICS = {
         "mean_dim_kernel_non_inner",
         "c968ad14d3ba76ed87c29e5e9346a0e392cdaeaeb01c0774cfd7c5c489394d1c",
     ): ("TILE_N",),
+    (
+        "mean_dim_kernel_non_inner",
+        "56072a75ec78b01ba81a0fc6851000ea7e8605454b8825b276f58e3a2547cd0c",
+    ): ("TILE_N",),
 }
 
 _native_commands = []
@@ -384,7 +388,9 @@ class Hosts:
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
+        self.index_put_ranks = self.manifest.get("index_put_ranks", {})
         self.scatter_ranks = self.manifest.get("scatter_ranks", {})
+        self.hygon_scatter_ranks = self.manifest.get("hygon_scatter_ranks", {})
         self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
         self.gather_ranks = self.manifest.get("gather_ranks", {})
         self.generated_kernel_sources = {
@@ -397,6 +403,11 @@ class Hosts:
                 ("gather", self.gather_ranks, "flag_gems.ops.gather.generate_code"),
                 ("scatter", self.scatter_ranks, "flag_gems.ops.scatter.generate_code"),
                 (
+                    "hygon_scatter",
+                    self.hygon_scatter_ranks,
+                    "flag_gems.runtime.backend._hygon.ops.scatter.generate_code",
+                ),
+                (
                     "index_copy",
                     self.index_copy_ranks,
                     "flag_gems.ops.index_copy_.generate_code",
@@ -405,6 +416,11 @@ class Hosts:
                     "index_add",
                     self.index_add_ranks,
                     "flag_gems.ops.index_add.generate_code",
+                ),
+                (
+                    "index_put",
+                    self.index_put_ranks,
+                    "flag_gems.ops.index_put.generate_code",
                 ),
                 (
                     "scatter_add",
@@ -512,8 +528,14 @@ class Hosts:
             value.__name__ == "triton"
             or (
                 value.__name__ in self.modules
-                and value.__name__.removeprefix("flag_gems.runtime.backend.")
-                in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+                and (
+                    value.__name__.removeprefix("flag_gems.runtime.backend.")
+                    in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+                    or (
+                        value.__name__ == "flag_gems.ops.cat"
+                        and self.manifest["backend"]["vendor"] == "thead"
+                    )
+                )
             )
         ):
             found = types.SimpleNamespace(**vars(value))
@@ -679,6 +701,16 @@ class Hosts:
                         for rank, name in self.index_add_ranks.items()
                     }
                 elif (
+                    kind.__module__.removeprefix("flag_gems.runtime.backend.")
+                    == "_hygon.ops.scatter"
+                    and self.hygon_scatter_ranks
+                    and kind is self.originals[kind.__module__].ScatterFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._scatter_wrapper
+                        for rank, name in self.hygon_scatter_ranks.items()
+                    }
+                elif (
                     self.scatter_ranks
                     and kind is self.originals["flag_gems.ops.scatter"].ScatterFunction
                 ):
@@ -694,6 +726,18 @@ class Hosts:
                     found.overloads = {
                         rank: self.modules[name]._scatter_add_wrapper
                         for rank, name in self.scatter_add_ranks.items()
+                    }
+                elif (
+                    self.index_put_ranks
+                    and kind
+                    is self.originals["flag_gems.ops.index_put"].IndexPutFunction
+                ):
+                    prefix = "_index_put_wrapper_"
+                    found.overloads = {
+                        fn.removeprefix(prefix): getattr(self.modules[name], fn)
+                        for name in self.index_put_ranks.values()
+                        for fn in self.manifest["modules"][name]["functions"]
+                        if fn.startswith(prefix)
                     }
             else:
                 return value

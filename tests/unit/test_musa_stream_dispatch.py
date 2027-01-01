@@ -225,15 +225,25 @@ def test_unlisted_vendor_event_degrades_to_the_host_clock(vendor):
 
 
 def test_metax_host_event_preserves_public_type(vendor, monkeypatch):
+    from torch_fl.accelerator.metax import _metax_compat as metax
+
     vendor("metax")
     monkeypatch.setattr(flagos, "synchronize", lambda: None)
-    start = flagos.Event(enable_timing=True)
-    end = flagos.Event(enable_timing=True)
-    assert isinstance(start, flagos.Event)
-    assert not start.query()
-    start.record()
-    start.wait()
+    monkeypatch.setattr(torch.cuda, "Event", flagos.Event)
+    waited = []
+    native = types.SimpleNamespace(wait_event=waited.append)
+    monkeypatch.setattr(metax, "_real_stream", lambda index: native)
+    stream = metax._MetaxStreamShim()
+    start = stream.record_event()
+    assert isinstance(start, torch.cuda.Event)
     start.synchronize()
     assert start.query()
-    end.record()
-    assert start.elapsed_time(end) >= 0
+    stream.wait_event(start)
+    assert waited == [start]
+
+    first = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    assert not first.query()
+    assert stream.record_event(first) is first
+    assert stream.record_event(end) is end
+    assert first.elapsed_time(end) >= 0

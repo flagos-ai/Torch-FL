@@ -44,6 +44,51 @@ def test_vector_mask_coordinates_and_values(length, period):
 
 
 @pytest.mark.anyplatform
+def test_advanced_index_update_broadcasts_separated_dimensions():
+    host = torch.arange(60).reshape(3, 4, 5)
+    device = host.to("flagos:0")
+    rows = torch.tensor([[0], [-1]])
+    columns = torch.tensor([[4, 0]])
+    values = torch.arange(16).reshape(2, 2, 4) - 32
+    host[rows, :, columns] = values
+    device[rows.to(device.device), :, columns.to(device.device)] = values.to(
+        device.device
+    )
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_scalar_cube_preserves_input_and_allocates_output():
+    host = (torch.arange(561).reshape(17, 33) % 11 - 5).float() / 8
+    device = host.to("flagos:0")
+    actual = device.pow(3)
+    assert actual.device == device.device
+    assert actual.data_ptr() != device.data_ptr()
+    torch.testing.assert_close(actual.cpu(), host.pow(3), rtol=2e-6, atol=0)
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("counts", [[], [0, 0]])
+def test_repeat_interleave_empty_result(counts):
+    host = torch.tensor(counts, dtype=torch.long)
+    device = host.to("flagos:0")
+    actual = torch.repeat_interleave(device)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), torch.repeat_interleave(host))
+
+
+@pytest.mark.anyplatform
+def test_division_by_broadcast_integer_column():
+    host = torch.arange(-6, 6, dtype=torch.float32).reshape(4, 3)
+    column = torch.tensor([[17], [-7], [1]], dtype=torch.long)
+    device = host.to("flagos:0")
+    result = device.t() / column.to(device.device)
+    assert result.device == device.device
+    torch.testing.assert_close(result.cpu(), host.t() / column, rtol=1e-6, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("counts", [[1, 1], [0, 2], [2, 1]])
 def test_repeat_interleave_column_view(counts):
     grid = torch.tensor([[counts[0], 2, 3], [counts[1], 2, 4]])
@@ -443,6 +488,17 @@ def test_fake_fill_preserves_metadata():
         assert fake.device == device.device
         assert fake.shape == device.shape
     torch.testing.assert_close(device.cpu(), torch.ones(3, 4))
+
+
+@pytest.mark.anyplatform
+def test_fp32_self_attention_preserves_sequence_layout():
+    generator = torch.Generator().manual_seed(1729)
+    host = torch.randn((1, 2, 64, 64), generator=generator)
+    device = host.to("flagos:0")
+    expected = F.scaled_dot_product_attention(host, host, host)
+    actual = F.scaled_dot_product_attention(device, device, device)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=2e-5)
 
 
 @pytest.mark.anyplatform
@@ -854,7 +910,25 @@ def test_eigvals_batched_transposed_dense():
 @pytest.mark.anyplatform
 @pytest.mark.parametrize("step", [1, 2], ids=["contiguous", "strided"])
 def test_erfinv_inplace_domain_and_alias(step):
-    host = torch.tensor([-1.5, -1.0, -0.9980577, -0.5, 0.0, 0.5, 0.99999, 1.0, 2.0])
+    host = torch.tensor(
+        [
+            -1.5,
+            -1.0,
+            -0.99999,
+            -0.9999338,
+            -0.9980577,
+            -0.5,
+            0.0,
+            0.5,
+            0.9980577,
+            0.9999338,
+            0.99999,
+            1.0,
+            2.0,
+            float("nan"),
+        ],
+        dtype=torch.float32,
+    )
     storage = torch.full((host.numel() * step,), -7.0)
     storage[::step] = host
     device = storage.to("flagos:0")
@@ -870,6 +944,9 @@ def test_ldl_factor_ex_batched_singular():
     matrix = host.to("flagos:0").transpose(-1, -2)
     result = torch.linalg.ldl_factor_ex(matrix)
     torch.testing.assert_close(result.info.cpu(), torch.linalg.ldl_factor_ex(host).info)
+    checked = torch.linalg.ldl_factor_ex(matrix[:1], check_errors=True)
+    assert checked.info.device == matrix.device
+    torch.testing.assert_close(checked.info.cpu(), torch.zeros(1, dtype=torch.int32))
     with pytest.raises(RuntimeError):
         torch.linalg.ldl_factor_ex(matrix, check_errors=True)
 
@@ -956,6 +1033,14 @@ def test_batched_matmul_partial_row_tile(rows, op):
         assert result.dtype == torch.bfloat16
         assert result.shape == expected.shape
         torch.testing.assert_close(result.cpu().float(), expected, rtol=0, atol=0)
+
+    destination = torch.empty_like(result) if op == "bmm" else bias.clone()
+    if op == "bmm":
+        assert torch.bmm(a, b, out=destination) is destination
+    else:
+        assert destination.baddbmm_(a, b) is destination
+    assert destination.device == a.device and destination.dtype == a.dtype
+    torch.testing.assert_close(destination.cpu().float(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
@@ -1559,6 +1644,18 @@ def test_aminmax_global_out_supports_aliased_outputs():
 
 
 @pytest.mark.anyplatform
+def test_copy_transposed_values_into_strided_columns():
+    host = torch.arange(30, dtype=torch.bfloat16).reshape(6, 5)
+    actual = host.to("flagos:0")
+    target = actual[:, 1:4].T
+    for offset in (1, 3):
+        source = torch.arange(18, dtype=host.dtype).reshape(3, 6) + offset
+        host[:, 1:4].T.copy_(source)
+        assert target.copy_(source.to(actual.device)) is target
+        torch.testing.assert_close(actual.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("selected", [False, True])
 def test_masked_scatter_broadcast_exact_source_on_view(selected):
     base = torch.arange(24, dtype=torch.bfloat16).reshape(4, 6)
@@ -1592,18 +1689,23 @@ def test_nll_backward_mean_ignores_padding_with_scalar_gradient():
             total.to(device),
         )
 
-    actual = backward("flagos:0")
-    assert actual.device == torch.device("flagos:0")
-    torch.testing.assert_close(actual.cpu(), backward("cpu"), rtol=1e-4, atol=1e-4)
+    # Reuse the same specialization after changing the labels and total weight.
+    for all_ignored in (False, True):
+        if all_ignored:
+            labels.fill_(-100)
+            total.zero_()
+        actual = backward("flagos:0")
+        assert actual.device == torch.device("flagos:0")
+        torch.testing.assert_close(actual.cpu(), backward("cpu"), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_small_mm_reuses_shape_bucket(dtype):
     device = torch.device("flagos:0")
-    for size in (4, 32, 4):
-        data = torch.arange(size * size, dtype=dtype).reshape(size, size)
-        left, right = data % 7 - 3, data % 5 - 2
+    for m, k, n in ((4, 4, 4), (32, 32, 32), (32, 64, 16), (4, 4, 4)):
+        left = torch.arange(m * k, dtype=dtype).reshape(m, k) % 7 - 3
+        right = torch.arange(k * n, dtype=dtype).reshape(k, n) % 5 - 2
         actual = torch.mm(left.to(device), right.to(device))
         assert actual.device == device
         torch.testing.assert_close(actual.cpu(), left @ right, rtol=0, atol=0)

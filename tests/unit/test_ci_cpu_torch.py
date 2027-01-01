@@ -320,6 +320,40 @@ def test_native_host_masks_image_compilers(vendor):
         assert f"{path}:ro,size=1m" in mounts
 
 
+@pytest.mark.parametrize("model", ["", "/models/qwen3"])
+def test_ppu_installs_tokenizers_only_for_model_jobs(model):
+    hook = (ROOT / ".github/scripts/hooks/set_env_thead.sh").read_text()
+    deps = hook.split("\ninstall_cpu_torch\n", 1)[1].split("# Copy only the helper", 1)[
+        0
+    ]
+    result = subprocess.run(
+        ["bash", "-eu", "-c", 'pip_retry() { echo "$@"; }\n' + deps],
+        env={
+            "CI_STAGE": "integration",
+            "PIP_INDEX_URL": "https://index.example/simple",
+            "PIP_DEFAULT_TIMEOUT": "120",
+            "MODEL_PATH": model,
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    packages = result.stdout.split()
+    assert {
+        "pytest",
+        "numpy",
+        "packaging>=26.0",
+        "PyYAML==6.0.1",
+        "sqlalchemy==2.0.48",
+    } <= set(packages)
+    assert all(
+        line.startswith("--index-url https://index.example/simple ")
+        for line in result.stdout.splitlines()
+    )
+    for package in ("transformers>=4.51,<5", "sentencepiece", "tiktoken", "protobuf"):
+        assert (package in packages) == bool(model)
+
+
 @pytest.mark.parametrize("shadow", ["", "metadata", "triton", "version"])
 def test_ppu_rejects_image_flagtree(monkeypatch, shadow):
     hook = (ROOT / ".github/scripts/hooks/set_env_thead.sh").read_text()
@@ -372,3 +406,49 @@ def test_later_bash_steps_keep_cpu_interpreter_and_target(tmp_path, platform, ta
     missing = subprocess.run(probe, env=env, capture_output=True, text=True)
     assert missing.returncode != 0
     assert "Missing CPU Torch interpreter" in missing.stderr
+
+
+@pytest.mark.parametrize(
+    ("compiler", "pythonpath"),
+    [
+        ("flagtree", None),
+        ("flagtree", ""),
+        ("flagtree", "/work/target:/opt/sdk/python"),
+        ("triton", "/opt/triton-utils:/work/test target"),
+    ],
+)
+def test_image_compiler_stays_out_of_nested_bash(tmp_path, compiler, pythonpath):
+    hook = tmp_path / "image.sh"
+    hook.write_text(
+        'if [[ -z "${SDK_READY:-}" && -n "${PYTHONPATH:-}" ]]; then\n'
+        '  export PYTHONPATH="/sdk/python:$PYTHONPATH"\n'
+        "fi\n"
+        f'export PYTHONPATH="/opt/{compiler}${{PYTHONPATH:+:$PYTHONPATH}}"\n'
+        "export SDK_READY=1\n"
+    )
+    env = dict(
+        os.environ,
+        BASH_ENV=str(ROOT / ".github/scripts/lib/ci_python_env.sh"),
+        FLAGOS_ACCELERATOR="gcu",
+        TORCH_FL_PREVIOUS_BASH_ENV=str(hook),
+        TORCH_FL_CPU_PYTHON=sys.executable,
+    )
+    env.pop("SDK_READY", None)
+    if pythonpath is None:
+        env.pop("PYTHONPATH", None)
+    else:
+        env["PYTHONPATH"] = pythonpath
+    probe = 'printf "%s\\n" "${PYTHONPATH-unset}" "$SDK_READY"'
+    result = subprocess.run(
+        ["bash", "-ec", 'bash -ec "$1"', "probe", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        f"/sdk/python:{pythonpath}"
+        if pythonpath
+        else ("unset" if pythonpath is None else ""),
+        "1",
+    ]

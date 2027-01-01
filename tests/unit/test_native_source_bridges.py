@@ -223,6 +223,8 @@ def test_hcu_floating_square_keeps_the_configured_mul_dispatcher(functions):
         typed=True,
     )
     assert "MulTensorFnSource.Available()" in generated
+    assert 'GetBackendForOp("mul.Tensor") == Backend::kFlagGems' in generated
+    assert "if (power == 3.0) return at::mul(at::mul(self, self), self);" in generated
     assert "c10::isFloatingType(self.scalar_type())" in generated
     assert "exponent.toDouble() == 2.0" in generated
     assert "return at::mul(self, self);" in generated
