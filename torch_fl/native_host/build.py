@@ -927,7 +927,6 @@ def stage_rank_modules(provider, namespace, package, family):
         "index_copy": 2,
         "index_add": 2,
         "scatter": 1,
-        "scatter_add": 1,
         "gather": 0,
     }[family]
     for rank in range(1, 9):
@@ -1130,14 +1129,10 @@ def stage_python_hosts(
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
         )
     if vendor == "thead":
-        ranked_providers += (
-            ("gather", "flag_gems.ops.gather", "gather_ranks"),
-            ("scatter", "flag_gems.ops.scatter", "scatter_ranks"),
-        )
+        ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
     if vendor in ("hygon", "thead"):
-        ranked_providers += (
-            ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),
-        )
+        # FlagGems 5.5 implements scatter_add via scatter with reduce="add".
+        ranked_providers += (("scatter", "flag_gems.ops.scatter", "scatter_ranks"),)
     modules = collect_modules(
         functions
         + registry_functions

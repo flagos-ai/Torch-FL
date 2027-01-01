@@ -238,7 +238,7 @@ _COHORTS = {
                 "op": "aten::cat",
                 "module": "flag_gems.runtime.backend._ascend.ops.cat",
                 "function": "cat",
-                "sha256": "d2ae9dd545992fefa40cfc70166adb095694b6fe77b362e652b978f54c26316e",
+                "sha256": "0c7a247c749d7d9ac58dd7d29ffa7def8492fb7cd4268db29bc819cca871a0b1",
                 "dtypes": ["Float", "BFloat16"],
                 "same_tensor_metadata": True,
                 "min_tensors": 2,
