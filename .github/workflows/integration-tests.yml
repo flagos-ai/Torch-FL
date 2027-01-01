@@ -147,7 +147,7 @@ jobs:
 
       - name: Checkout wheelhouse receiver from the workflow revision
         if: needs.configuration.outputs.platform == 'ascend'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -253,7 +253,7 @@ jobs:
           mv -- "$stale_git" "$previous_git/"
 
       - name: Checkout resolved Torch-FL source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.checkout_repository || github.repository }}
           ref: ${{ inputs.checkout_ref || github.ref }}
@@ -1019,7 +1019,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout trusted report code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.workflow_sha }}

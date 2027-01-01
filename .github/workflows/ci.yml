@@ -206,13 +206,13 @@ jobs:
       hygon_native_host_seed_run: ${{ steps.hygon-seed.outputs.run_id }}
     steps:
       - name: Checkout trusted plan code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: control
           persist-credentials: false
       - name: Checkout source data
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ needs.resolve-checkout.outputs.repository }}
           ref: ${{ needs.resolve-checkout.outputs.ref }}
@@ -302,7 +302,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout trusted report code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
