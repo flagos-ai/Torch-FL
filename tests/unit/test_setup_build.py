@@ -1039,7 +1039,7 @@ def test_wheel_stages_cpp_cuda_graph_header(
     "vendor, requirement, supported",
     [
         ("cambricon", "triton==3.4.0+mlu2.1.1", True),
-        ("tsingmicro", "flagtree==0.7.0+tsingmicro3.6", True),
+        ("tsingmicro", "flagtree==0.8.0+tsingmicro3.6", True),
         ("drobotics", None, False),
     ],
 )

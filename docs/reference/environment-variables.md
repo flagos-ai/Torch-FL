@@ -335,6 +335,7 @@ project's own spelling.
 
 | Variable | Owner | Direction | Purpose |
 |----------|-------|-----------|---------|
+| `AMDGCN_USE_BUFFER_OPS` | FlagTree | Set if unset | On Hygon with HIP 6.3.26113 and FlagTree 0.8.0+hcu3.6, default to `0` to avoid an incompatible buffer intrinsic in DTK 2604 clang. |
 | `GEMS_VENDOR` | FlagGems | Set if unset | FlagGems' own vendor selector (`nvidia`, `metax`, `hygon`, `ascend`, `mthreads`, `enflame`, …). torch_fl fills it from the detected hardware or the build record so FlagGems does not have to guess. An explicit value torch_fl cannot configure raises `RuntimeError` at `import torch_fl` instead of being silently passed on |
 | `TORCH_DEVICE_BACKEND_AUTOLOAD` | PyTorch | Set if unset | torch's device-backend entry-point autoload. torch_fl sets it to `0` on MUSA builds so vendor plugins (e.g. `torch_musa`) do not claim `PrivateUse1` during `import torch` |
 | `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER` | PyTorch | Set if unset | Inductor's choice between its static Triton launcher and Triton's own. torch_fl sets it to `0` on a build without `torch._C._StaticCudaLauncher` (the CPU torch wheel this build pairs with an external `libtorch_cuda.so`), because a `torch.compile` that does not name the `flagos` backend otherwise dies before generating a kernel - see the static-launcher note below |
