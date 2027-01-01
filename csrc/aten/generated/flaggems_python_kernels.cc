@@ -4879,6 +4879,15 @@ static TypedSourceSlot NativeLayerNormFnSource("aten::native_layer_norm", "flag_
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
   UnboxToFlagos(result[2]);
+#if defined(USE_DCU)
+  const auto dtype = input.scalar_type();
+  if ((dtype == at::kHalf || dtype == at::kBFloat16) &&
+      (!weight || weight->scalar_type() == dtype) &&
+      (!bias || bias->scalar_type() == dtype)) {
+    result[1] = result[1].to(dtype);
+    result[2] = result[2].to(dtype);
+  }
+#endif
   return {result[0], result[1], result[2]};
 }
 

@@ -68,7 +68,8 @@ def test_vector_index_errors_are_immediate(key):
     index = torch.tensor([0, key, 2], device=DEVICE)
     with pytest.raises(IndexError):
         source.index_select(0, index)
-    with pytest.raises(IndexError):
+    # ATen gather reports bounds failures as RuntimeError, unlike index_select.
+    with pytest.raises(RuntimeError, match=rf"index {key} is out of bounds"):
         source.gather(0, index)
     if key == -1:
         torch.testing.assert_close(source[index].cpu(), torch.tensor([0, 3, 2]))

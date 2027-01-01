@@ -3908,7 +3908,21 @@ def gen_flaggems_python_kernel(
             )
         make = ", ".join(f"result[{i}]" for i in range(n))
         correction = ""
-        if op == "linalg_ldl_factor_ex":
+        if op == "native_layer_norm":
+            # HCU accumulates statistics in FP32. ATen exposes that precision
+            # only for mixed affine parameters on low-precision inputs.
+            correction = (
+                "#if defined(USE_DCU)\n"
+                "  const auto dtype = input.scalar_type();\n"
+                "  if ((dtype == at::kHalf || dtype == at::kBFloat16) &&\n"
+                "      (!weight || weight->scalar_type() == dtype) &&\n"
+                "      (!bias || bias->scalar_type() == dtype)) {\n"
+                "    result[1] = result[1].to(dtype);\n"
+                "    result[2] = result[2].to(dtype);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "linalg_ldl_factor_ex":
             # The HCU host can return the batch info without raising on a
             # singular factor. Only a checked call should inspect that status.
             correction = (
