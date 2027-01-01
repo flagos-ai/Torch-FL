@@ -77,9 +77,16 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
     const auto& tensors = torch::jit::peek(*stack, 0, args.size());
     if (tensors.isTensorList()) {
       std::optional<c10::Device> device;
+      // CPU staging makes independent copies and loses output aliases.
+      at::Tensor out;
+      if (op.schema().overload_name() == "out") {
+        out = torch::jit::peek(*stack, 2, args.size()).toTensor();
+        at::assert_no_internal_overlap(out);
+      }
       for (const auto& tensor : tensors.toTensorVector()) {
         c10::impl::check_and_update_common_device(
             device, tensor, "aten::cat", "tensors");
+        if (out.defined()) at::assert_no_overlap(out, tensor);
       }
     }
   }
@@ -116,6 +123,22 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   if (event) {
     event->effective = "cpu_fallback";
     event->reason = "unregistered";
+  }
+  if (schema.name() == "aten::fill_") {
+    auto& target = torch::jit::peek(*stack, 0, schema.arguments().size());
+    auto self = target.toTensor();
+    if (self.numel() && at::has_internal_overlap(self) == at::MemOverlap::Yes) {
+      // A constant fill can write each broadcast location once. The generic
+      // fallback's copy-back would reject the original expanded destination.
+      auto sizes = self.sizes().vec();
+      for (int64_t d = 0; d < self.dim(); ++d) {
+        if (self.stride(d) == 0) sizes[d] = 1;
+      }
+      target = self.as_strided(sizes, self.strides());
+      at::native::cpu_fallback(op, stack);
+      stack->back() = self;
+      return;
+    }
   }
   at::native::cpu_fallback(op, stack);
 }
