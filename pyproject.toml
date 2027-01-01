@@ -73,7 +73,7 @@ dev = [
     "pytest",
     # Pinned to the version CI installs in .github/workflows/lint.yml so a local
     # `ruff` behaves identically to the gate.
-    "ruff==0.15.12",
+    "ruff==0.17.8",
 ]
 # CUDA communication is separate from the base functional installation. This
 # extra is for CUDA wheels only and requires a matching toolkit/driver and the
