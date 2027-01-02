@@ -70,8 +70,8 @@ def records(now):
         torch_version="2.10.0+cpu",
         vendor_torch_version="2.10.0+metax3.8.1.0",
         sdk_version="3.8.1.3",
-        flaggems_version="5.5.0rc1.post20261218",
-        flagtree_version="0.8.0rc1.post20261217+metax3.6",
+        flaggems_version="5.5.0",
+        flagtree_version="0.8.0+metax3.6",
         hardware="C550",
         device_id="device-1",
     )
@@ -382,7 +382,7 @@ def nvidia_build(build):
         wheel_version="2.10.0+cuda13.0",
         sdk_version="13.0",
         vendor_torch_version="2.10.0+cu130",
-        flagtree_version="0.8.0rc1.post20261217",
+        flagtree_version="0.8.0",
     )
 
 

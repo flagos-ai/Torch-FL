@@ -255,6 +255,20 @@ def test_patch_declines_when_flagos_runtime_raises(shim, monkeypatch):
     assert _dcu_compat.patch_torch_cuda_for_dcu() is False
 
 
+@pytest.mark.parametrize(
+    "hip,tree,expected",
+    [
+        ("6.3.26113", "0.8.0+hcu3.6", True),
+        ("6.3.26113", "0.7.0+hcu3.6", False),
+        ("6.3.26113", "0.8.0", False),
+        (None, "0.8.0+hcu3.6", False),
+    ],
+)
+def test_buffer_ops_workaround(monkeypatch, hip, tree, expected):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: tree)
+    assert _dcu_compat.needs_buffer_ops_workaround(hip) is expected
+
+
 def test_patch_is_idempotent(shim):
     assert _dcu_compat.patch_torch_cuda_for_dcu() is True
     first = torch.cuda.get_device_properties

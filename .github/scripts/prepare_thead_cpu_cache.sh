@@ -9,8 +9,8 @@ source .github/version-pins.env
 ci_image="$(awk '$1 == "ci_image:" { print $2 }' .github/configs/thead.yml)"
 if [[ "$ci_image" != harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0rc1@sha256:408120289f8b101c79afd38a2d854c3d1a7debc9bb602321cf847461c2d3f73a ||
       "$CPU_TORCH_VERSION_DEFAULT" != 2.10.0 ||
-      "$FLAGGEMS_VERSION_DEFAULT" != 5.5.0rc1.post20261218 ||
-      "$FLAGTREE_VERSION_thead" != 0.8.0rc1.post20261217+ppu3.6 ]]; then
+      "$FLAGGEMS_VERSION_DEFAULT" != 5.5.0 ||
+      "$FLAGTREE_VERSION_thead" != 0.8.0+ppu3.6 ]]; then
   echo '::warning::No Ubuntu compiler pin matches the current T-Head CI cohort.'
   exit 1
 fi
@@ -39,10 +39,10 @@ download "https://download-r2.pytorch.org/whl/cpu/$torch" "$torch" \
   ee40b8a4b4b2cf0670c6fd4f35a7ef23871af956fecb238fbf5da15a72650b1d &
 torch_pid=$!
 download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flag-gems/$FLAGGEMS_VERSION_DEFAULT/$gems" "$gems" \
-  7d3385bf613a9d2e1ea720d5dbf33dd9acae8da8310af60afcda6bf436bb0954 &
+  338583f2b2ff26d91582e2c5c6d1cea63f7ec5b7feda8902bb15842eebc1110b &
 gems_pid=$!
 download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flagtree/$FLAGTREE_VERSION_thead/$tree" "$tree" \
-  ac6e822ca1ce02206a4db1cbc907027a8ff1f7718df1eaa4c58f27362d8e7938 &
+  3824639b225ac95eae0dee953b3af5b9db41b165302ab68532d2bc335ce2d890 &
 tree_pid=$!
 download "https://github.com/ccache/ccache/releases/download/v4.14.3/$ccache" "$ccache" \
   e4583fd653b794a480b9915358679a75cdd7a7010dd865eaf4cbdc61e665a3f0 &

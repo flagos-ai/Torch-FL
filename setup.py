@@ -1324,7 +1324,7 @@ def _get_setup_kwargs():
 #     a plain `triton` requirement is the wrong shape. Declaring triton next to a
 #     vendor FlagTree is what produces Ascend's "0 active drivers" failure.
 #
-# The RC wheels share the flagos-pypi-230 index. Install torch_fl from the
+# The stable wheels share the flagos-pypi-230 index. Install torch_fl from the
 # vendor lane and CPU PyTorch from its upstream CPU index.
 VERSION_PINS = os.path.join(SOURCE_DIR, ".github", "version-pins.env")
 

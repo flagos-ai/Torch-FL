@@ -206,7 +206,7 @@ def test_cohort_changes_fail_before_admission(policy, published, monkeypatch, ch
     row = policy["entries"][0]
     sources = {row["module"]: {"sha256": row["sha256"]}}
     if change == "version":
-        monkeypatch.setattr(variants.importlib.metadata, "version", lambda _: "5.5.0")
+        monkeypatch.setattr(variants.importlib.metadata, "version", lambda _: "0.0.0")
     elif change == "source":
         path.write_text(path.read_text() + "# changed\n")
     elif change == "manifest":

@@ -228,6 +228,26 @@ class TestCategoryMembership:
         assert "cat" in _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS")
 
 
+@pytest.mark.parametrize("arity", [2, 3])
+@pytest.mark.parametrize("typed", [False, True])
+def test_positional_out_returns_all_references(arity, typed):
+    names = [f"out{i}" for i in range(arity)]
+    schema = _FakeNativeFunction([("Tensor", n) for n in ["self", *names]])
+    schema.func.arguments.out = schema.func.arguments.flat_all[1:]
+    body = _emit(
+        op="sample.out",
+        fn_type="SampleOutFn",
+        ret_type="::std::tuple<" + ", ".join(["at::Tensor &"] * arity) + ">",
+        args=[("const at::Tensor &", "self")] + [("at::Tensor &", n) for n in names],
+        gems_func="flag_gems.sample_out",
+        category="out_variant_gemsout",
+        func=schema,
+        typed=typed,
+    )
+    assert "CallPythonOp_GenericTuple" in body
+    assert "return {" + ", ".join(names) + "};" in body
+
+
 class TestEmitter:
     """The category produces the list-call body and nothing else."""
 

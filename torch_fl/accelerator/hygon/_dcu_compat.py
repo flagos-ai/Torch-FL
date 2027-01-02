@@ -43,6 +43,7 @@ Two entry points:
 """
 
 import ctypes
+import importlib.metadata
 import glob
 import os
 from dataclasses import dataclass, field
@@ -592,6 +593,16 @@ def _patch_benchmark_cache():
         return torch.empty(64 * 1024 * 1024, dtype=torch.int32, device="flagos")
 
     HIPDriver.get_empty_cache_for_benchmark = get_empty_cache_for_benchmark
+
+
+def needs_buffer_ops_workaround(hip_version):
+    """DTK 2604 clang rejects FlagTree's llvm.amdgcn.make.buffer.rsrc signature."""
+    if hip_version != "6.3.26113":
+        return False
+    try:
+        return importlib.metadata.version("flagtree") == "0.8.0+hcu3.6"
+    except importlib.metadata.PackageNotFoundError:
+        return False
 
 
 def patch_torch_cuda_for_dcu(*, flaggems_flash=False) -> bool:

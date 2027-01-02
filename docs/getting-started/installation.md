@@ -49,24 +49,21 @@ Platform-specific requirements (CUDA toolkit version, vendor SDK paths, addition
 
 ## Runtime Dependencies and the Package Index
 
-A wheel declares the four things it needs and cannot work without: `torch`, and
-the three packages built outside this repository — **FlagTree** (the Triton build
-carrying the vendor's backend), **FlagGems** (the operator source) and **FlagCX**
-(the distributed backend). They are pinned to the exact versions the wheel was
-built against, taken from
-[`.github/version-pins.env`](../../.github/version-pins.env), which is the same
-file the CI setup scripts read. Nothing about them is a range: `flagtree` and
-`flagcx` are not on PyPI at all, `flag_gems` there is an older cohort than the
-one the per-op routing tables in `torch_fl/configs/backends_*.conf` were
-generated against, and a FlagTree build is per-platform (its package name carries
-the vendor's Triton backend suffix, e.g. `+hcu3.6` for DCU).
+For PyTorch 2.10 builds, use the stable releases of **FlagTree 0.8.0**,
+**FlagGems 5.5.0** and **FlagCX 0.15.0** where enabled. Both CI and wheel
+metadata use [the exact pins](../../.github/version-pins.env). Match the
+Python ABI and vendor suffix to the target platform. For example, Hygon
+uses `flagtree==0.8.0+hcu3.6` and `flagcx==0.15.0+dtk2604`.
+On NVIDIA, FlagCX is available through the optional `cuda-comm` extra.
+For TsingMicro CPython 3.10, use the `flagos-pypi-tsingmicro` vendor index
+for `flagtree==0.8.0+tsingmicro3.6`.
 
 That means the index has to carry more than one location. Which one serves what:
 
 | Requirement | Where it is published |
 |---|---|
 | `torch_fl` | `flagos-pypi-<vendor>` — the lane named by the wheel's local version (`2.10.0+hygon` → `flagos-pypi-hygon`) |
-| `flag_gems`, `flagcx`, `flagtree` | `flagos-pypi-230`, for every platform |
+| `flag_gems`, `flagcx`, `flagtree` | `flagos-pypi-230` or the matching vendor index |
 | `torch==2.10.0+cpu` | `https://download.pytorch.org/whl/cpu` |
 | everything else (`packaging`, `PyYAML`, `numpy`, …) | PyPI (or a mirror) |
 
