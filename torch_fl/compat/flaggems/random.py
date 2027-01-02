@@ -61,7 +61,6 @@ def fill_low_precision_uniform(samples, levels):
     """Fill a flat view with a uniform grid of exactly representable values."""
     import torch
     import triton
-    from flag_gems.ops.mul import _launch_scalar
     from flag_gems.ops.randint import randint_kernel
     from flag_gems.runtime import torch_device_fn
     from flag_gems.utils.random_utils import philox_backend_seed_offset
@@ -99,6 +98,13 @@ def fill_low_precision_uniform(samples, levels):
             return torch.div(integers, float(levels), out=samples)
         # Both buffers are flat device tensors. Launch directly because PPU's
         # public multiply rejects the FlagOS device alias.
+        if _hosts is not None and _build_config.ACCELERATOR == "hygon":
+            # Use the registered HCU host. The generic tuner restores output_ptr
+            # between trials and requires a Python launch even for fresh outputs.
+            from _hygon.ops.mul import _launch_scalar
+        else:
+            from flag_gems.ops.mul import _launch_scalar
+
         scale = _hosts.resolve(_launch_scalar) if _hosts is not None else _launch_scalar
         scale(integers, 1.0 / levels, samples, samples.dtype)
     return samples

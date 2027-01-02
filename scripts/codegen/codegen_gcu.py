@@ -4304,17 +4304,9 @@ def main():
                     "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                     "  }\n"
                     if op == "relu"
-                    else (
-                        "#ifdef FLAGOS_FLAGGEMS_PYTHON\n"
-                        "  if (self.scalar_type() == at::kDouble) {\n"
-                        "    auto result = at::empty(self.sizes(), self.options());\n"
-                        "    at::exp_out(result, self);\n"
-                        "    return result;\n"
-                        "  }\n"
-                        "#endif\n"
-                        if op == "exp"
-                        else ""
-                    )
+                    # FP64 exp.out calls functional exp on GCU. Let the unary
+                    # dtype guard handle it without redispatching to exp.out.
+                    else ""
                 ),
                 base_disp=schema_to_cpp_name(base)[1],
                 at_op=AT_OP_OVERRIDES.get(op, base),

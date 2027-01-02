@@ -225,11 +225,16 @@ class KernelEntry:
         cost_model_mode = lib_tuner and wrapper._flagtune_mode is TuningMode.COST_MODEL
         if cost_model_mode:
             # Use the published tuner's legal runtime candidate domain.
-            if getattr(wrapper, "early_config_prune", None) is not None:
+            pruned = getattr(wrapper, "early_config_prune", None) is not None
+            if pruned and not (
+                selector and _launcher.backend_contract()["vendor"] == "hygon"
+            ):
                 return None
             from flag_gems.flagtune.inference import cost_model
 
             try:
+                if pruned:
+                    return fixed(wrapper, args, options, cost_model=cost_model)
                 configs = cost_model.runtime_candidates(
                     wrapper, wrapper._flagtune_op_name, options
                 )

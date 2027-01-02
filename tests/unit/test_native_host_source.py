@@ -404,8 +404,37 @@ def test_hygon_mul_respects_shape_pruning_and_hooks(
     assert kernel.autotuner_config(tuner, (17,), fp32) is small
     assert kernel.autotuner_config(tuner, (2048,), fp32) is None
     assert kernel.autotuner_config(tuner, (17,), {"dtype": "bfloat16"}) is large
+    expanded = types.SimpleNamespace(
+        pre_hook=None, kwargs={"BLOCK_SIZE": 256}, num_warps=2, num_stages=1
+    )
+
+    def runtime_candidates(bound, op, options):
+        assert op == "mul"
+        assert bound.nargs["n_elements"] in (17, 2048)
+        candidates = bound.early_config_prune([expanded], bound.nargs, **options)
+        if not candidates:
+            raise RuntimeError("No legal configs")
+        return candidates
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.flagtune.inference",
+        types.SimpleNamespace(
+            cost_model=types.SimpleNamespace(runtime_candidates=runtime_candidates)
+        ),
+    )
+    tuner._flagtune_op_name = "mul"
+    tuner.nargs = None
     tuner._flagtune_mode = mode.COST_MODEL
+    assert kernel.autotuner_config(tuner, (17,), fp32) is expanded
+    assert kernel.autotuner_config(tuner, (2048,), fp32) is None
+    assert tuner.nargs is None
+    expanded.pre_hook = lambda _: None
     assert kernel.autotuner_config(tuner, (17,), fp32) is None
+    expanded.pre_hook = None
+    tuner.early_config_prune = lambda *args, **kwargs: [expanded]
+    assert kernel.autotuner_config(tuner, (17,), fp32) is None
+    tuner.early_config_prune = prune
     tuner._flagtune_mode = mode.DEFAULT
     small.pre_hook = lambda _: None
     assert kernel.autotuner_config(tuner, (17,), fp32) is None
@@ -864,6 +893,48 @@ def heuristics_for_tile_size(max_tile_size, *sizes):
     heuristic = generated["heuristics_for_tile_size"]
     assert heuristic(128, 64) == heuristic(128, 64) == 64
     assert heuristic.cache_info().hits == 1
+
+
+def test_metax_cached_mm_selector_uses_bound_kernels(source_module, monkeypatch):
+    original = source_module(
+        """
+from functools import lru_cache
+class Kernel:
+    pass
+_simt_row_kernel = Kernel()
+mm_kernel = Kernel()
+@lru_cache(maxsize=4096)
+def _dispatch_mm(rows):
+    return (_simt_row_kernel if rows == 1 else mm_kernel), 1, False
+""",
+        "_metax.ops.mm",
+    )
+    source, record = build.source_module(original, "fg_aot")
+    assert "_dispatch_mm" in record["functions"]
+    generated = {}
+    exec(source, generated)
+    spec = importlib.util.spec_from_file_location(
+        "host_loader", SOURCE.with_name("load.py")
+    )
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    row, gemm, partial = object(), object(), object()
+    hosts.objects = {id(original._simt_row_kernel): row, id(original.mm_kernel): gemm}
+    generated["_bind"](lambda value: hosts.objects.get(id(value), value))
+    select = generated["_dispatch_mm"]
+    assert select(1)[0] is row
+    assert select(8)[0] is gemm
+    assert select(1)[0] is row
+    assert select.cache_info().hits == 1
+    monkeypatch.setitem(
+        sys.modules, "triton", types.SimpleNamespace(KernelInterface=original.Kernel)
+    )
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(torch_device_fn=None)
+    )
+    hosts.objects[id(partial)] = gemm
+    assert hosts.resolve({original._simt_row_kernel: partial})[row] is gemm
 
 
 def test_native_host_cython_argument_and_tuple_choices(source_module):

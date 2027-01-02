@@ -684,13 +684,15 @@ def source_module(module, package, modules=()):
             continue
         value = vars(module).get(getattr(node, "name", ""))
         function = value.fn if type(value).__name__ == "ConstexprFunction" else value
-        # FlagGems 5.5 caches tile selection. Compile the wrapped definition
-        # and retain its lru_cache decorator on the compiled function.
-        if (
-            module.__name__ == "flag_gems.utils.shape_utils"
-            and getattr(node, "name", None) == "heuristics_for_tile_size"
-            and type(value).__name__ == "_lru_cache_wrapper"
-        ):
+        # Compile cached selectors against the bound globals. MetaX compares
+        # the returned kernel by identity when choosing the launch grid.
+        if type(value).__name__ == "_lru_cache_wrapper" and (
+            module.__name__.removeprefix("flag_gems.runtime.backend."),
+            node.name,
+        ) in {
+            ("flag_gems.utils.shape_utils", "heuristics_for_tile_size"),
+            ("_metax.ops.mm", "_dispatch_mm"),
+        }:
             function = value.__wrapped__
         if isinstance(node, ast.FunctionDef) and isinstance(
             function, types.FunctionType
