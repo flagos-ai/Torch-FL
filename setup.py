@@ -1270,7 +1270,7 @@ def _get_setup_kwargs():
         name="torch_fl",
         version=version,
         description="FlagGems operators as a custom PyTorch device (flagos)",
-        author="FlagGems Team",
+        author="The FlagOS contributors",
         packages=find_packages(
             include=["torch_fl*", "accelerator*", "csrc.runtime.accelerator*"]
         ),
@@ -1324,7 +1324,7 @@ def _get_setup_kwargs():
 #     a plain `triton` requirement is the wrong shape. Declaring triton next to a
 #     vendor FlagTree is what produces Ascend's "0 active drivers" failure.
 #
-# The RC wheels share the flagos-pypi-230 index. Install torch_fl from the
+# The stable wheels share the flagos-pypi-230 index. Install torch_fl from the
 # vendor lane and CPU PyTorch from its upstream CPU index.
 VERSION_PINS = os.path.join(SOURCE_DIR, ".github", "version-pins.env")
 

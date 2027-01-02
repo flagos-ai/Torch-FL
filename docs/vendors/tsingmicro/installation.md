@@ -18,7 +18,7 @@ no CI job and no published wheel.
   the CMake cache variable `KUIPER_ROOT` (`-DKUIPER_ROOT=/path/to/kuiper`).
 - **FlagGems**: `flag_gems==5.4.0` (the version the routing tables were generated
   against).
-- **FlagTree** `flagtree==0.7.0+tsingmicro3.6` supplies the TsingMicro Triton backend.
+- **FlagTree** `flagtree==0.8.0+tsingmicro3.6` supplies the TsingMicro Triton backend.
 - **Python** 3.10 matches the published TsingMicro FlagTree wheel.
 - **Device access**: the TX8 runtime must see at least one device (`tsm_smi`
   lists them).
@@ -226,9 +226,8 @@ is otherwise indistinguishable from a workload that launched no kernels.
 
 - **No CI and no published wheel.** Every result in this guide is on-hardware
   measurement, not continuous validation.
-- **No FlagTree or FlagCX pin.** `setup.py` declares a plain `triton>=3.5.1` for
-  this platform, and FlagCX has no TsingMicro build in the version pins, so
-  distributed collectives are not validated.
+- **No FlagCX pin.** The published FlagCX 0.15.0 wheel targets CPython 3.12.
+  This build uses CPython 3.10 and does not validate distributed collectives.
 - **No complex64 on the device.** The Triton backend has no complex pointer
   type; keep complex tensors on the CPU. The Qwen-Image-2.1 rope is the known
   workaround.

@@ -3973,8 +3973,8 @@ def gen_flaggems_python_kernel(
                 f"  {out_name}.copy_(result);\n"
                 f"  return {out_name};"
             )
-    elif category == "out_variant_gemsout":
-        out_name = [a.name for a in out_args][0]
+    elif category == "out_variant_gemsout" and len(out_args) == 1:
+        out_name = out_args[0].name
         if op in _FLAGGEMS_REFLECTION_OUT_DIMS:
             body = (
                 f"  auto result = {gen_call};\n"
@@ -3995,13 +3995,9 @@ def gen_flaggems_python_kernel(
                 "    at::native::resize_output(out, at::infer_size(condition.sizes(), values));\n"
                 "  }\n"
             ) + body
-    elif category == "out_variant_gemskwout":
-        # gems declares the out tensor(s) as REQUIRED keyword-only params and
-        # writes into them in place (see the kwout branch in
-        # discover_flaggems_ops). They are already in `kwargs`, so gen_call
-        # forwards them by name; discard the returned handle -- it aliases the
-        # very tensor(s) we were handed -- and return the aten out arg(s). No
-        # copy_ back: that would be a self-copy.
+    elif category in ("out_variant_gemsout", "out_variant_gemskwout"):
+        # FlagGems 5.5 accepts positional outputs for some multi-output ops.
+        # Unpack its result by arity and return the original ATen references.
         out_names = [a.name for a in out_args]
         if len(out_names) == 1:
             call, make = f"  {gen_call};", out_names[0]
@@ -4042,14 +4038,15 @@ def gen_flaggems_python_kernel(
             original_call, [(list_name, list_name), (dim_name, dim_name)]
         )
     else:
-        outputs = (
-            ret_type.count(",") + 1
-            if category == "tuple_return"
-            else len(out_args)
-            if category in ("out_variant", "out_variant_gemskwout")
-            and len(out_args) > 1
-            else 1
-        )
+        outputs = 1
+        if category == "tuple_return":
+            outputs = ret_type.count(",") + 1
+        elif category in (
+            "out_variant",
+            "out_variant_gemsout",
+            "out_variant_gemskwout",
+        ):
+            outputs = len(out_args)
         original_call = tuple_call(outputs) if outputs > 1 else gen_call
         replacement = native_call(
             original_call,

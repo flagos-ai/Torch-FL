@@ -187,6 +187,7 @@ def listed(name: str) -> frozenset[str]:
 
 FOREIGN: dict[str, str] = {
     "GEMS_VENDOR": "vendor autodetection in FlagGems",
+    "AMDGCN_USE_BUFFER_OPS": "FlagTree HCU buffer lowering on DTK 2604",
     "TORCH_DEVICE_BACKEND_AUTOLOAD": "torch's device-backend entry-point autoload",
     "FLAGCX_TORCH_BACKEND": "FlagCX's torch plugin selector",
     "TILELANG_DISABLE_CACHE": "tilelang's kernel cache",

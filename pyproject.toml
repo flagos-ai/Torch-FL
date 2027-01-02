@@ -35,7 +35,7 @@ readme = "README.md"
 # failing later inside the extension.
 license = {text = "Apache-2.0"}
 authors = [
-    {name = "FlagGems Team"}
+    { name = "The FlagOS contributors" },
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -73,13 +73,13 @@ dev = [
     "pytest",
     # Pinned to the version CI installs in .github/workflows/lint.yml so a local
     # `ruff` behaves identically to the gate.
-    "ruff==0.15.12",
+    "ruff==0.17.8",
 ]
 # CUDA communication is separate from the base functional installation. This
 # extra is for CUDA wheels only and requires a matching toolkit/driver and the
 # NVIDIA FlagOS package index. test_ci_version_pins.py keeps this declaration
 # aligned with FLAGCX_VERSION_cuda; other vendors retain their existing pins.
-cuda-comm = ["flagcx==0.15.0rc1+cuda13.3"]
+cuda-comm = ["flagcx==0.15.0+cuda13.3"]
 
 [tool.setuptools]
 # Install the preflight as a standalone script so running it can inspect a

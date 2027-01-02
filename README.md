@@ -17,7 +17,7 @@ With torch-fl, developers can use `device="flagos"` in standard PyTorch APIs acr
 
 Supported platforms include NVIDIA, Huawei Ascend, MetaX, Hygon, T-Head PPU, Kunlunxin, Enflame, Moore Threads, TsingMicro, Iluvatar, Cambricon, Apple Silicon, D-Robotics BPU, and Biren. Support varies by platform. See [Hardware Support](#hardware-support) and the [Compatibility Matrix](docs/reference/compatibility.md).
 
-![One PyTorch device type across multiple platforms](docs/assets/flagos-device.svg)
+![One PyTorch device type across multiple platforms](https://raw.githubusercontent.com/flagos-ai/Torch-FL/main/docs/assets/flagos-device.svg)
 
 In eager mode, torch-fl [selects a route for each operator](docs/architecture/), so one model can use both FlagGems and vendor kernels.
 

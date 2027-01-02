@@ -1023,7 +1023,6 @@ def stage_rank_modules(provider, namespace, package, family, *, stem_family=None
         "index_copy": 2,
         "index_add": 2,
         "scatter": 1,
-        "scatter_add": 1,
         "gather": 0,
     }
     for rank in range(1, 9):
@@ -1254,12 +1253,9 @@ def stage_python_hosts(
         )
     if vendor == "thead":
         ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
-    if vendor in ("hygon", "thead"):
-        ranked_providers += (("scatter", "flag_gems.ops.scatter", "scatter_ranks"),)
     if vendor in ("hygon", "nvidia", "thead"):
-        ranked_providers += (
-            ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),
-        )
+        # FlagGems 5.5 implements scatter_add via scatter with reduce="add".
+        ranked_providers += (("scatter", "flag_gems.ops.scatter", "scatter_ranks"),)
     modules = collect_modules(
         functions
         + registry_functions
@@ -1268,6 +1264,9 @@ def stage_python_hosts(
     )
     for family, name, key in ranked_providers:
         if name in modules:
+            # FlagGems 5.5 uses shared indexing kernels without a rank generator.
+            if family == "index_put" and not hasattr(modules[name], "IndexPutFunction"):
+                continue
             generated, manifest[key] = stage_rank_modules(
                 modules[name], namespace, package, family
             )

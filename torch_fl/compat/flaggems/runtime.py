@@ -228,8 +228,12 @@ def configure_vendor(accelerator: str, flagos) -> None:
         _restore_dcu_hip_version()
         from torch_fl.accelerator.hygon._dcu_compat import (
             install_dcu_rng_bridge,
+            needs_buffer_ops_workaround,
             patch_torch_cuda_for_dcu,
         )
+
+        if needs_buffer_ops_workaround(torch.version.hip):
+            _env.set_foreign("AMDGCN_USE_BUFFER_OPS", "0")
 
         # Order matters. A decoupled DCU wheel runs on the official torch+cpu
         # wheel, whose torch.cuda reports is_available()=False and raises from

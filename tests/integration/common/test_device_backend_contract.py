@@ -143,3 +143,18 @@ def test_public_device_methods_do_not_raise():
     torch_fl.flagos.current_device()
     torch_fl.flagos.get_device_properties(0)
     torch_fl.flagos.synchronize()
+
+
+def test_embedding_with_repeated_indices_matches_cpu_backward():
+    weights = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
+    indices = torch.tensor([[1, 3, 1, 7], [0, 127, 3, 7]])
+    cpu = weights.requires_grad_()
+    device = weights.detach().to(DEVICE).requires_grad_()
+    reference = torch.nn.functional.embedding(indices, cpu)
+    actual = torch.nn.functional.embedding(indices.to(DEVICE), device)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+    reference.sum().backward()
+    actual.sum().backward()
+    assert device.grad.device == device.device
+    torch.testing.assert_close(device.grad.cpu(), cpu.grad, rtol=0, atol=0)

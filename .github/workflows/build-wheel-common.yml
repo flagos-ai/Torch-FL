@@ -123,7 +123,7 @@ jobs:
 
       - name: Checkout wheelhouse receiver from the workflow revision
         if: inputs.setup_platform == 'ascend'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -177,7 +177,7 @@ jobs:
           mv -- "$stale_git" "$previous_git/"
 
       - name: Checkout resolved Torch-FL source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.checkout_repository || github.repository }}
           ref: ${{ inputs.checkout_ref || github.ref }}
@@ -206,7 +206,7 @@ jobs:
       # A cold miss may save later; a failed matched transfer must not upload.
       - name: Look up pip downloads
         id: pip-cache-lookup
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         continue-on-error: true
         timeout-minutes: 1
         with:
@@ -228,7 +228,7 @@ jobs:
       - name: Restore pip downloads
         id: pip-cache
         if: ${{ steps.pip-cache-lookup.outcome == 'success' && steps.pip-cache-lookup.outputs.cache-matched-key != '' }}
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         continue-on-error: true
         timeout-minutes: 10
         env:
@@ -384,7 +384,7 @@ jobs:
       # slow or refused upload visible.
       - name: Upload wheel
         if: always() && inputs.upload_artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact_name }}
           path: dist/*.whl
@@ -401,7 +401,7 @@ jobs:
       # same 10 GB repository budget.
       - name: Save pip downloads
         if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.pip-cache-lookup.outcome == 'success' && steps.pip-cache-lookup.outputs.cache-primary-key != '' && steps.pip-cache-lookup.outputs.cache-hit != 'true' && (steps.pip-cache-lookup.outputs.cache-matched-key == '' || (steps.pip-cache.outcome == 'success' && steps.pip-cache.outputs.cache-matched-key != '')) }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         continue-on-error: true
         timeout-minutes: 3
         with:
