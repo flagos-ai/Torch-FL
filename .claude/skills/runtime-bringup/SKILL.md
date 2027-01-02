@@ -1,14 +1,8 @@
 ---
 name: runtime-bringup
 description: >
-  Implement the torch_fl device runtime contract for an accelerator that has no
-  backend at all yet — the ~38-function floor (28 C ABI functions +
-  10 allocator virtuals) that must exist before any operator can run. Use this
-  as the FIRST step for any new chip (Kunlun XPU, or any other), regardless of
-  whether it will later use CUDA-compatible boxing or a native operator library.
-  Covers: the exact function inventory and which file each goes in, the
-  USE_<VENDOR> macro wiring across three CMake sites, the allocator backend
-  selection block, and the operator-free smoke test that proves the runtime works.
+  Implement or audit the Torch-FL device runtime, allocator, stream ownership
+  and transfer contract for a new accelerator. Use before generating operators.
 ---
 
 # Device runtime bringup (torch_fl new accelerator)
@@ -20,80 +14,55 @@ allocate a tensor on it, copy H2D/D2H, and synchronize streams and events" —
 **with zero operators registered**. That intermediate state is real, testable,
 and the correct place to stop.
 
-It is a **gate, not a subroutine**. Both operator strategies
-([[cuda-compat-vendor]] for CUDA-compatible chips, [[native-op-backend]] for
-chips with their own operator library) assume this has already passed. Do not
-start either until the smoke test below is green, because an operator failure on
-top of a broken runtime is nearly impossible to attribute.
+Start with [accelerator intake](../accelerator-bringup/SKILL.md). Keep the
+PyTorch minor version fixed. Test the runtime without optional kernels when
+the build supports this. Then repeat the checks with the vendor wheel.
 
-Nothing here depends on torch version — that axis belongs to
-[[torch-version-port]].
+## Derive the contract from the selected revision
 
-## The contract, counted from the tree
+Read `csrc/include/flagos.h` and
+`csrc/runtime/allocator/device_memory_interface.h`. Compare declarations by
+name and signature with the runtime exports and allocator overrides. At the
+Biren bring-up there were 31 functions returning `Error_t`, two returning
+`Stream_t` and ten pure allocator methods. A count alone misses swapped or
+missing symbols. Document unsupported optional calls explicitly.
 
-Do not estimate this inventory. It is fixed and enumerable:
-
-| Surface | File | Count |
-|---|---|---|
-| C ABI runtime functions | `csrc/include/flagos.h` (`FLAGOS_EXPORT Error_t`) | **28** |
-| Allocator virtuals | `csrc/runtime/allocator/device_memory_interface.h` (`= 0;`) | **10** |
-| Vendor stream accessor | `GetDefault<Vendor>Stream` (optional, see below) | 0–2 |
-
-Verify the count yourself before starting, since `flagos.h` may have grown:
-
-```bash
-grep -c 'FLAGOS_EXPORT Error_t' csrc/include/flagos.h        # expect 28
-grep -c '= 0;' csrc/runtime/allocator/device_memory_interface.h  # expect 10
-```
-
-Every existing backend implements all 28 — cuda, musa, gcu, ascend, tsingmicro
-and bpu each expose exactly 28. There is no "partial runtime" precedent, and
-`torch.empty` on the device will fault if any are stubbed to return `Success`
-without doing the work.
-
-## Step 1 — read the reference implementation that matches your chip's shape
+## Choose a runtime reference
 
 Pick the closest existing vendor and read all three of its files end to end
 before writing anything. The choice matters more than it looks:
 
 | If the SDK … | Read | Because |
 |---|---|---|
-| ships a `libcudart` shim (`cuda_runtime.h` works) | `accelerator/nvidia/*.cc` — and reuse it verbatim via CMake, like `dcu` does | zero new runtime code; DCU adds no `dcu/` directory at all |
+| provides the runtime ABI used by an existing backend | check the platform's `runtime_dir` and its link requirements | Hygon reuses the NVIDIA runtime with an ABI shim |
 | is CUDA-shaped but renamed (`xxxMalloc`, `xxxStream_t`) | `accelerator/mthreads/*.cc` | a mechanical 1:1 port of the CUDA sources onto a renamed C API |
 | is a different model entirely (two-stage, context objects) | `accelerator/ascend/*.cc` + `accelerator/enflame/*.cc` | shows how to keep a shared default stream and drain it before host-visible memcpy |
 | has no stream concept | `accelerator/bpu/*.cc` | the degenerate case: streams emulated, `Event*` mostly no-ops |
 
-Kunlun XPU (XRE) is a *renamed-CUDA-shape* SDK (`xpu_malloc` / `XPUStream`), so
-`musa/` is the reference. Confirm that from the headers rather than assuming it.
+For SUPA, see `accelerator/biren/` for an independent runtime with a
+CUDA-shaped API, its own compiler and a vendor BLAS implementation.
 
-## Step 2 — the three files, and exactly what goes in each
-
-The 28 functions partition into three files per vendor. Keep the split; the CMake
-glob and every other backend depend on it.
-
-```
-csrc/runtime/accelerator/<vendor>/
-├── device.cc   #  5
-├── memory.cc   #  9
-└── stream.cc   # 14
-```
+## Map the runtime functions
 
 `device.cc` (5): `GetDeviceCount`, `GetDevice`, `SetDevice`,
 `DeviceGetStreamPriorityRange`, `DeviceSynchronize`
 
-`memory.cc` (9): `Malloc`, `Free`, `MallocHost`, `FreeHost`, `Memcpy`,
-`MemcpyAsync`, `PointerGetAttributes`, `Memset`, `MemsetAsync`
+`memory.cc` implements allocation, host pinning, `Memcpy`, `MemcpyAsync`,
+`MemcpyPeer`, pointer attributes and synchronous and asynchronous memset.
+`Borrow` lets BPU adopt caller-owned memory. Return `ErrorNotSupported`
+where the SDK cannot provide that contract.
 
-`stream.cc` (14): `StreamCreateWithPriority`, `StreamCreate`,
-`StreamGetPriority`, `StreamDestroy`, `StreamQuery`, `StreamSynchronize`,
-`StreamWaitEvent`, `EventCreateWithFlags`, `EventCreate`, `EventDestroy`,
-`EventRecord`, `EventSynchronize`, `EventQuery`, `EventElapsedTime`
+`stream.cc` implements stream creation, priority, querying, destruction,
+synchronization and waits, event creation, recording, queries, elapsed time,
+synchronization and destruction. Wire `GetDefaultStreamForDevice`,
+`GetCurrentStreamForDevice` and `SetCurrentStreamForDevice` into the guard.
+Test thread-local selection, device restoration and error handling.
 
-### The error mapping is the part that gets rushed
+### Error mapping
 
-`Error_t` has exactly five values (`Success`, `ErrorUnknown`,
-`ErrorNotReady`, `ErrorInvalidDevice`, `ErrorMemoryAllocation`). Two mappings are
-load-bearing and silently break things if collapsed into `ErrorUnknown`:
+Map `Success`, `ErrorUnknown`, `ErrorNotReady`, `ErrorInvalidDevice`,
+`ErrorMemoryAllocation` and `ErrorNotSupported`. Pay particular attention
+to two statuses.
 
 - **`ErrorNotReady`** — `StreamQuery` and `EventQuery` MUST return this (not an
   error) for "still running". The caching allocator's block-reuse path treats
@@ -120,7 +89,7 @@ races the kernel that produces the data. Ascend hit this and solved it in
 before writing `Memcpy`; the failure is nondeterministic and looks like a kernel
 bug.
 
-## Step 3 — the allocator backend (10 virtuals)
+## Implement the allocator backend
 
 Create `csrc/runtime/allocator/backends/<vendor>_memory.h` implementing
 `DeviceMemoryInterface`: `device_malloc`, `device_free`, `get_device_index`,
@@ -141,77 +110,32 @@ allocator slot torch_fl registers. Getting this wrong is a known trap:
   underneath, no c10::cuda symbols) — see `backends/hygon_memory.h`.
 - MUSA deliberately returns `false` even though a `MUSACachingAllocator` exists,
   because it claims the same PrivateUse1 slot flagos registers — see the comment
-  at `caching_device_allocator.cc:551`.
+  at `caching_device_allocator.cc`.
 
 **Default to `false`** for a new chip. The built-in block pool works, and you can
 delegate later once the vendor allocator's slot behaviour is understood.
 
-## Step 4 — wire the build (three sites, all mandatory)
+## Wire the build
 
-Missing any one of these produces a confusing failure rather than a clean error.
+1. Declare the platform in `cmake/flagos_platforms.json`. Check runtime_dir,
+   project languages, use_macro, kernel defaults, pins and registration groups.
+   Follow `cmake/FlagosPlatforms.cmake` and the consuming CMake targets before
+   adding a platform branch. Gate headers, libraries and device compilation
+   by the selected runtime and enabled kernel sets.
+2. Resolve SDK paths and wheel metadata in `setup.py`. Configure the runtime
+   target in `csrc/runtime/accelerator/CMakeLists.txt`. Verify configuration
+   fails clearly for missing required SDK components. A runtime-only build
+   should not require the operator library or device compiler.
+3. Select the allocator backend in `caching_device_allocator.cc`. Check the
+   default CUDA includes, guard, hooks, Python bindings and pinned-memory
+   detection. Verify that a different platform builds without this SDK.
 
-**Site 1 — `csrc/runtime/accelerator/CMakeLists.txt`.** Two separate blocks:
-the `project()` selector near the top (non-CUDA vendors declare `CXX C` so cmake
-does not demand nvcc), and the per-vendor source/link block below.
+## Test the installed runtime
 
-```cmake
-elseif(FLAGOS_ACCELERATOR STREQUAL "<vendor>")
-  project(FLAGOS_RUNTIME CXX C)
-...
-elseif(FLAGOS_ACCELERATOR STREQUAL "<vendor>")
-  file(GLOB SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/<vendor>/*.cc")
-  add_library(${LIBRARY_NAME} SHARED ${SOURCE_FILES})
-  target_include_directories(${LIBRARY_NAME} PUBLIC
-      ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR} ${<VENDOR>_HOME}/include)
-  target_link_directories(${LIBRARY_NAME} PRIVATE ${<VENDOR>_HOME}/lib)
-  target_link_libraries(${LIBRARY_NAME} PRIVATE <vendor_runtime_lib>)
-```
-
-Emit a `FATAL_ERROR` when the SDK is not found, naming the env var to set — copy
-the wording style of the bpu/ascend blocks. A link error 40 lines into a build is
-a worse experience than a configure-time message.
-
-**Site 2 — `csrc/CMakeLists.txt`**, define the macro:
-
-```cmake
-target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_<VENDOR>=1)
-```
-
-**Site 3 — `csrc/runtime/allocator/caching_device_allocator.cc`**, two edits.
-The include block at the top, and the selection block in
-`GetCachingAllocator()`. Note the CUDA include is guarded by a **negative**
-condition listing every non-CUDA vendor:
-
-```cpp
-#if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_DCU) && \
-    !defined(USE_GCU) && !defined(USE_MUSA) && !defined(USE_BPU)
-#include "backends/nvidia_memory.h"
-#endif
-```
-
-**Add your `USE_<VENDOR>` to that negative list.** Forgetting it is the single
-most likely mistake in this whole skill: both `nvidia_memory.h` and your header get
-included, and you get a duplicate-definition or wrong-backend selection that
-points nowhere near the real cause.
-
-Then add the `#elif defined(USE_<VENDOR>)` arm to `GetCachingAllocator()`, with a
-comment saying *why* your `provides_caching()` choice is what it is — every
-existing arm does, and those comments are the reason the DCU/MUSA divergence is
-understandable at all.
-
-**`setup.py`** — add the `FLAGOS_ACCELERATOR == "<vendor>"` arm for SDK discovery and
-cmake args. Follow the `musa`/`gcu` arms.
-
-## Step 5 — the operator-free smoke test
-
-Two gates. Symbol completeness first, because it is instant:
-
-```bash
-nm -D torch_fl/lib/libflagos.so | grep -c ' T '   # every one of the 28 exported
-```
-
-Then behaviour. This must pass with **no operators registered** — that is the
-point. Anything that reaches a kernel does not belong in this test:
+Follow the [wheel checks](../accelerator-bringup/SKILL.md) before installation.
+Compare exports of the built runtime with the header, then exercise behavior
+from outside the source tree.
+Run this smoke test before relying on numerical kernels.
 
 ```python
 import torch, torch_fl
@@ -230,28 +154,18 @@ torch.flagos.empty_cache()                      # block pool churn
 print(torch.flagos.memory_allocated(), torch.flagos.max_memory_allocated())
 ```
 
-Add it as `tests/integration/test_<vendor>_runtime.py` with a
-`@pytest.mark.<vendor>` marker registered in `pyproject.toml`.
+Reuse the device, transfer, allocator and stream suites under
+`tests/integration/common/`. Cover invalid devices, empty and broadcast
+copies, dtype changes, noncontiguous layouts, pinned memory and two-way
+peer copies where hardware permits. Leave multi-device behavior unverified
+on single-card machines.
 
-Also exercise the allocator under churn — allocate/free in a loop across two
-streams. Block reuse is where an `ErrorNotReady` mapping mistake surfaces, and a
-single-allocation test will never catch it.
+Record a consumer stream, queue subsequent work, release storage, then
+force allocator churn. Check the data in both release orders and verify
+reuse after completion. Copy a known pattern for exact comparison so
+matrix rounding cannot mask a lifetime failure. Exercise pool wraparound
+for borrowed queues. For owned queues, test destruction before storage
+release and final use. Restore the original stream on exit.
 
-## Done criteria
-
-- `grep -c 'FLAGOS_EXPORT Error_t' csrc/include/flagos.h` functions all
-  implemented, none stubbed to a bare `return Success;`
-- All 10 allocator virtuals implemented; `provides_caching()` decision commented
-- `USE_<VENDOR>` added at all three CMake/allocator sites, **including the
-  negative CUDA-include guard**
-- `FLAGOS_ACCELERATOR=<vendor> pip install -e .` builds
-- Smoke test passes with zero operators registered
-- Allocator churn loop across two streams passes
-
-## What to hand off
-
-State explicitly which operator path comes next and on what evidence. If the
-vendor ships a torch wheel containing `libtorch_cuda.so` whose `nm` shows
-`at::add`/`at::mm`, go to [[cuda-compat-vendor]] — it is roughly an order of
-magnitude less work. Otherwise [[native-op-backend]]. Decide from the SDK, not
-from marketing claims about CUDA compatibility.
+Hand off the SDK evidence and the first failing case to
+[accelerator bring-up](../accelerator-bringup/SKILL.md).

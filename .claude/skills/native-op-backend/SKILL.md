@@ -1,49 +1,31 @@
 ---
 name: native-op-backend
 description: >
-  Enable operators on an accelerator that is NOT CUDA-compatible, by binding its
-  native operator library (Ascend ACLNN, Enflame topsaten, Moore Threads mudnn,
-  Kunlun XDNN, …) per operator through category-based codegen. Use this after
-  runtime-bringup passes and after cuda-compat-vendor has been ruled out by
-  measurement. Covers: the category system that makes codegen tractable, writing
-  the vendor op_api_common/op_preparation layer, the OPS mapping table, the
-  kAscend-style backend slot and conf routing, and per-op CPU comparison tests.
+  Extend a native accelerator library through category-based code generation.
+  Use after runtime validation to generate PrivateUse1 registrations and
+  route individual ATen overloads by dtype.
 ---
 
 # Native operator backend (torch_fl, non-CUDA-compatible chip)
 
-## When this is the right path
+## Choose this path
 
-Only after [[cuda-compat-vendor]] Step 1 has been *measured* and failed. This
-route is roughly an order of magnitude more work, so the cheap check is always
-worth running first.
+Use [accelerator bring-up](../accelerator-bringup/SKILL.md) to confirm the
+runtime and vendor API. A CUDA-shaped SDK can expose a different ABI. SUPA
+uses stock CPU torch, BRCC for generated device code and suBLAS for matrix
+products. Check for PrivateUse1 conflicts before importing vendor plugins.
 
-**Prerequisite:** [[runtime-bringup]] green. Every kernel here allocates its
-output through the flagos allocator and runs on a flagos stream; neither exists
-until the 28-function contract is implemented.
-
-## Why the CUDA codegen cannot be copied
-
-On the CUDA-compatible path a generated kernel body is a single line —
-`at::op(args)` — because `DeviceBoxingGuard` rewrites device metadata and
-PyTorch's own registered kernel does the work. **That shortcut does not exist
-here.** A native kernel body must call the vendor C ABI itself, which means it has
-to marshal arguments into vendor wrapper types, **allocate its own output and
-infer the output shape and dtype**, and then run the vendor's call sequence
-(often two-stage: query workspace size, then execute).
-
-| | CUDA-compatible codegen | native codegen |
-|---|---|---|
-| Kernel body | one line, `at::op(args)` | marshalling + output allocation + vendor call |
-| Information source | entirely in the ATen schema | the schema **does not carry** the vendor API name or marshalling rules |
-| Coverage strategy | enumerate every operator | **by category + mapping table**, expanded category by category |
+A generated wrapper must check the schema, shape, devices and supported
+dtypes, allocate output, respect the current stream, and map vendor errors.
+Some libraries need a workspace query. BLAS-style APIs may instead take
+raw pointers, leading dimensions and transpose flags.
 
 `docs/vendors/ascend/aclnn-codegen.md` is the reference write-up for this whole
 approach — read it before starting. It also documents two dead ends that were
 measured and closed off (boxing into torch_npu's key, and intercept-based
 routing), so you do not need to re-explore them.
 
-## The central insight: categories, not operators
+## Group operators by calling convention
 
 Hand-writing 138 kernels is intractable; generating 138 kernels from 63
 **categories** is not. The vendor calling convention is highly uniform, and the
@@ -93,14 +75,14 @@ nm -D --defined-only /opt/<vendor>/lib/lib<vendorops>.so | grep ' T ' | head -40
    (Caller, almost always — hence `op_preparation`.)
 5. **Stream/context argument** — what does the op take, and how do you get it
    from the flagos stream? This is where [[runtime-bringup]]'s
-   `GetDefault<Vendor>Stream` accessor gets used.
+   `GetCurrentStreamForDevice` accessor gets used.
 
 Record the answers in `docs/vendors/<vendor>/` as you go. Reconstructing them
 later from generated code is far harder than writing them down now.
 
 ## Step 2 — the vendor support layer (hand-written, once)
 
-Two headers, mirroring the Ascend layout:
+For descriptor-based libraries, the Ascend layout provides a starting point.
 
 ```
 csrc/aten/backends/<vendor>/
@@ -112,10 +94,9 @@ csrc/aten/backends/<vendor>/
     └── <vendor>_kernels.cc   # emitted by the generator, never hand-edited
 ```
 
-`EXEC_<VENDOR>_CMD` must hide the entire call sequence — workspace query,
-workspace allocation, execute, error check — so that a category template stays
-one readable line. If a template needs to know about workspaces, the macro is not
-doing its job.
+Keep workspace allocation and error checking in common helpers. For the
+BLAS pattern, see `csrc/aten/backends/biren/op_api_common.h` and
+`scripts/codegen/codegen_biren.py`.
 
 Error handling: convert every vendor status into a `TORCH_CHECK` with the
 operator name and the vendor error string. A native backend without this is
@@ -127,76 +108,41 @@ than exceptions.
 Create `scripts/codegen/codegen_<vendor>.py` modelled on `scripts/codegen/codegen_ascend.py`,
 which has four parts:
 
-- **`OPS`** — `schema op name → (category, vendor-name override)`. **The only
-  hand-maintained data.**
-- **`SKIP`** — ops deliberately hand-written for this backend. A duplicate
-  registration in the same backend slot **crashes at import**, so an op is either
-  generated or hand-written, never both.
-- **`CATEGORIES`** — `category → kernel body template`.
-- **Name reuse** — import `schema_to_cpp_name` from `scripts/codegen/codegen_ops.py`.
-  If `XxxFn`/`xxx_dispatcher` names diverge from `csrc/aten/generated/ops.h`, the
-  link fails.
+- A per-overload registry maps schemas to categories and vendor functions.
+- Category templates express layout, dtype, output and launch semantics.
+- Use `schema_to_cpp_name` from `scripts/codegen/codegen_ops.py` for dispatcher
+  names. Avoid duplicate claims across handwritten and generated registrations.
+- Emit the registration fragment declared in `cmake/flagos_platforms.json`.
+  Add a handwritten operator only with a documented generator limitation
+  and explicit human approval.
 
-### Declare no dispatchers of your own
+### Reuse the shared dispatcher
 
-This is the most common structural mistake. `csrc/aten/generated/ops.h` already
-has the `XxxFn` typedefs and `DECLARE_DISPATCHER`; `ops.cc` already has
-`ADD_IMPL_TO_DISPATCHER`; `register.inc` already binds the ATen operator to
-`xxx_dispatcher`. Your generator emits **only** the kernel plus:
-
-```cpp
-REGISTER_IMPL_TO_DISPATCHER(XxxFn, xxx_dispatcher,
-                            Backend::k<Vendor>, XxxKernel<Vendor>);
-```
-
-This hangs your kernel in the `k<Vendor>` slot of a dispatcher that already
-exists. Declaring your own typedefs produces either a duplicate-symbol link
-failure or, worse, a second dispatcher nothing routes to — so the kernel compiles,
-registers, and never runs.
-
-Reuse `schema_to_cpp_name` from `scripts/codegen/codegen_ops.py` rather than
-reimplementing the name mangling.
+Use the existing function type and dispatcher in `csrc/aten/generated/ops.h`.
+Register the vendor implementation with `REGISTER_IMPL_TO_DISPATCHER` and
+emit its PrivateUse1 claim once. Check the selected fragments for duplicates.
 
 ## Step 4 — backend slot and routing
 
-Three edits outside the generator:
-
-1. **Backend enum** — add `k<Vendor>` alongside `kAscend` in the `Backend` enum
-   (`csrc/aten/dispatcher.h`), and teach `GetBackendForOp` to resolve it.
-2. **Conf file** — `torch_fl/configs/backends_<vendor>.conf`, with `op = <vendor>`
-   lines. This is what routes an op to your slot **at runtime**; a registered
-   kernel with no conf line never executes. The generator should rewrite a
-   `# --- generated ---` block at the end of this file idempotently.
-3. **CMake** — generated sources under `csrc/aten/backends/<vendor>/` must be
-   excluded from other platforms' builds. They are covered by the generic
-   `FLAGOS_BUILD_VENDOR` gate in `csrc/CMakeLists.txt` (which keeps only the
-   `FLAGOS_ACCELERATOR` vendor's directory): add `<vendor>` to its directory list,
-   no per-vendor switch needed.
-
-Registration and routing are **two separate mechanisms**. A kernel that is
-registered but unrouted is the most common "my kernel does nothing" cause; check
-the conf before debugging the kernel.
+1. Declare the backend slot and route metadata in `csrc/aten/route.h` and
+   `route.cc`. Use the shared dispatcher for selection. Gate device sources
+   on the platform and `FLAGOS_BUILD_VENDOR`.
+2. Regenerate the vendor fragments and run `scripts/codegen/gen_vendor_confs.py`
+   for generated configurations. Preserve the ownership of sparse configurations.
+   Record supported dtypes by overload. Use `none` for unsupported combinations.
+   Rerun both generators and compare all outputs, including new files.
+3. Compare the installed configuration, compiled kernel sets and actual
+   dispatch for the same test. A registered kernel can still be unreachable.
 
 ## Step 5 — verify each operator against CPU
 
-Per-operator CPU comparison is the only trustworthy check — a native kernel that
-returns plausible-looking wrong numbers is the characteristic failure of this path.
-
-```bash
-FLAGOS_ACCELERATOR=<vendor> FLAGOS_BUILD_VENDOR=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 \
-  pip install -e . --no-build-isolation
-
-FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_<vendor>.conf \
-  pytest tests/integration/ops/ -m "<vendor>" -v
-```
-
-Pass **all** the build env vars explicitly. `setup.py` defaults to
-`FLAGOS_ACCELERATOR=cuda`, and omitting them fails at the cmake configure stage with an
-error that does not obviously point back at the missing variable.
-
-Tolerances measured on Ascend, useful as a sanity reference: unary ≤4.4e-5,
-binary ≤4.7e-6, comparison ops exact. A unary op off by 1e-2 is a bug, not
-hardware noise.
+Follow [wheel qualification](../accelerator-bringup/SKILL.md). Add cases to
+`tests/integration/test_eager_ops.py` with its strict fixture. Keep shared
+runtime regressions in `tests/integration/common/`. Record input, compute,
+accumulation and output dtypes separately. Test an unsupported dtype as a
+negative control. Compare with the PyTorch reference using tolerances
+appropriate for the operation and dtype. Include explicit gradients,
+mutations and error cases where applicable.
 
 Cover per operator: several shapes (including empty and 1-element), every dtype
 you claim, non-contiguous inputs (a wrapper that ignores strides passes contiguous
@@ -204,29 +150,13 @@ tests and fails here), and broadcasting for binaries.
 
 ## Growth strategy
 
-1. `unary` category, one operator, end to end until the CPU comparison passes.
-2. Rest of `unary` — should be one `OPS` line each.
-3. `binary` + `binary_scalar` (introduces broadcasting and `at::infer_size`).
-4. `reduce` (introduces int-array marshalling and keepdim shape math).
-5. `gemm` and the rest, by workload need.
-
-After each category: run the suite, update `docs/reference/operator-support.md`
-from **measured** results, commit. Do not accumulate five categories of unverified
-kernels — attributing a failure across them costs more than the incremental runs.
-
-## Done criteria
-
-- Generator runs clean, is idempotent (second run leaves no diff), emits no
-  duplicate `k<Vendor>` registration
-- `SKIP` and the generated set are disjoint — an op is generated **or**
-  hand-written, never both, or import crashes
-- Every generated op has a conf line routing to it
-- Every claimed op has a passing CPU-comparison test at the tolerances above
-- `docs/vendors/<vendor>/` records the five Step-1 answers and the category table
-- `docs/reference/operator-support.md` updated from measured results per AGENTS.md
+Use target-model route statistics to choose the next category. Prioritize
+repeated host transfers and high-cost fallback operations. Rerun isolated
+strict tests and the same model after each change. Record failures and
+untested cases separately. Keep measurements with the PR and update
+`docs/reference/operator-support.md` only on explicit request.
 
 ## Related
 
-[[runtime-bringup]] (prerequisite) · [[cuda-compat-vendor]] (must be ruled out
-first) · [[torch-version-port]] (supplies `ops.h`/`register.inc`) ·
+[[runtime-bringup]] · [[accelerator-bringup]] · [[torch-version-port]] ·
 [[pre-pr-checks]] (before opening the PR)

@@ -28,23 +28,9 @@ Keep them apart:
 
 ## Branch model
 
-Branches are **per-torch-minor and are siblings, not descendants**. `main` tracks
-one line (currently 2.10.x, per `docs/reference/compatibility.md`); `2.9`,
-`2.12`, `2.13` are peers. A chip port targets whichever version branch it needs
-and is never the reason a version branch exists.
-
-```bash
-git fetch flagos main
-git switch -c 2.9 flagos/main     # branch from main, not from another version branch
-```
-
-Branching from another version branch inherits that version's signature fixes,
-which are exactly what you are trying to re-derive. Start from `main`.
-
-Note that `main` may not carry codegen infrastructure at all — at time of writing
-`2.13` is the reference implementation for it. If `scripts/codegen/codegen_ops.py` is
-absent on your base, port the infra first (see [[cuda-op-integration]] Step 0,
-which lists the precise file set to `git checkout 2.13 --`).
+Use the intended upstream minor branch if it exists, or the agreed base
+for the port. Development branches stay on the contributor fork. Creating
+an upstream stable branch requires explicit maintainer authorization.
 
 ## Step 1 — pin a CPU-only torch, deliberately
 
@@ -54,12 +40,9 @@ pip install torch==2.9.0+cpu --index-url https://download.pytorch.org/whl/cpu
 python -c "import torch; print(torch.__version__)"   # must print 2.9.0+cpu
 ```
 
-**CPU-only is a requirement, not a convenience.** The CUDA-compatible operator
-path supplies GPU symbols out-of-band through a preloaded external
-`libtorch_cuda.so`; a pip CUDA torch in the same env introduces a second,
-possibly mismatched copy of those symbols and the resulting failures are
-attributed to codegen. `torch.__version__` must keep its `+cpu` suffix through
-the entire port — check it again at the end.
+Keep the reference environment isolated. Match the target platform's
+torch ABI, SDK and published dependencies during hardware validation.
+Check that library search paths do not introduce a second core libtorch.
 
 ## Step 2 — regenerate ATen codegen
 
@@ -71,20 +54,11 @@ after the pin, never before:
 FLAGOS_CODEGEN_ALL=1 python scripts/codegen/codegen_ops.py
 ```
 
-Emitted into `csrc/aten/generated/`: `ops.h` (typedefs + `DECLARE_DISPATCHER`),
-`ops.cc` (`ADD_IMPL_TO_DISPATCHER`), `cuda_kernels.cc` (boxing kernels), and
-`register.inc` (wrappers + `m.impl()` lines).
-
-Two things to check on the output, both cheap and both catching real problems:
-
-Run codegen through the same isolated environment used for the build. For a CUDA
-boxing validation, preload only the CUDA-specific libraries from the matching
-CUDA torch wheel; keep the active pip torch CPU-only. Do not inherit vendor-box
-`PYTHONPATH` or `LD_LIBRARY_PATH` entries, because they can import a second torch
-or vendor shim and produce false registration failures.
+Inspect generated dispatcher declarations, registration fragments and
+kernel wrappers. Run codegen in the pinned build environment.
 
 ```bash
-FLAGOS_CODEGEN_ALL=1 bash scripts/vendor/with_nvidia_libtorch.sh python scripts/codegen/codegen_ops.py \
+FLAGOS_CODEGEN_ALL=1 python scripts/codegen/codegen_ops.py \
   2>&1 | tee /tmp/torch-codegen.log
 
 # 1. No dropped operators. Any "SKIP <op>" or "WARN" means an op failed to
@@ -99,7 +73,7 @@ FLAGOS_CODEGEN_ALL=1 bash scripts/vendor/with_nvidia_libtorch.sh python scripts/
 # 2. Idempotency. Compare two complete generated patches, not the working tree
 #    against HEAD (a valid version port is expected to differ from HEAD).
 git diff --binary > /tmp/codegen-1.patch
-FLAGOS_CODEGEN_ALL=1 bash scripts/vendor/with_nvidia_libtorch.sh python scripts/codegen/codegen_ops.py \
+FLAGOS_CODEGEN_ALL=1 python scripts/codegen/codegen_ops.py \
   > /tmp/torch-codegen-second.log 2>&1
 git diff --binary > /tmp/codegen-2.patch
 cmp -s /tmp/codegen-1.patch /tmp/codegen-2.patch && echo idempotent
@@ -165,43 +139,11 @@ python -c "import torch_fl" 2>&1 | head -20   # names one op
 
 ## Step 4 — build and verify
 
-Build with the CUDA operator path on, since that is what codegen produces:
-
-```bash
-FLAGOS_BUILD_FLAGGEMS_CPP=OFF FLAGOS_BUILD_FLAGGEMS=OFF pip install -e . --no-build-isolation
-```
-
-The generated C++ sources link against the CPU torch libraries, while CUDA
-symbols resolve at runtime from the matching external CUDA assets. On this
-repository's CUDA path, the top-level CMake project still enables the CUDA
-language and may run nvcc compiler identification during configuration; that
-is expected for the existing build system and does not mean a CUDA torch was
-installed. The important invariant is that the active Python torch remains
-CPU-only and no second core libtorch is preloaded. If a CUDA torch is installed
-in the environment, stop and recreate the environment before attributing any
-error to codegen.
-
-Then, through the preload wrapper:
-
-```bash
-bash scripts/vendor/with_nvidia_libtorch.sh python -c "import torch_fl; print('ok')"
-bash scripts/vendor/with_nvidia_libtorch.sh python -m pytest tests/integration/ops/ \
-    -m "not flaggems and not flaggems_python" -q
-```
-
-### Known-benign failures
-
-Under the external-libtorch scheme (CPU pip torch + preload), the two
-`*_out_cuda_override` dispatch-log tests can fail with `Allocator not initialized
-for device` from `CUDACachingAllocator.cpp`. Cause: PyTorch primes the CUDA
-caching allocator inside `torch.cuda._lazy_init()`, which this scheme
-deliberately never calls; a fresh subprocess doing *nothing but* an out-variant op
-allocates into a caller-provided `out` before anything warms the allocator.
-
-This is an environment artifact, not a codegen defect — with a real pip CUDA
-torch installed the same tests pass. Accept or xfail them; do not "fix" it by
-reaching into `torch.cuda` internals, which is precisely what the scheme avoids.
-Ascend-marked tests skipping is also expected.
+Build the selected platform's normal wheel with its declared kernel sets.
+Run [wheel preflight and installed tests](../accelerator-bringup/SKILL.md).
+Check for registration errors at import, then exercise the changed
+overloads including cold out variants. Record the exact failing signature
+before revising the corresponding generator.
 
 ## Step 5 — record the version in the docs that assert it
 
@@ -219,8 +161,8 @@ A version port that leaves the docs claiming the old range is half-done. Update:
 - `FLAGOS_CODEGEN_ALL=1 python scripts/codegen/codegen_ops.py` runs clean: no `SKIP`, no
   `WARN`, and a second run leaves no diff
 - Operator count matches what the conf lists (no silent drops vs the base branch)
-- `import torch_fl` is clean through `scripts/vendor/with_nvidia_libtorch.sh`
-- `tests/integration/ops/` passes modulo the allocator cold-start tests above
+- The installed wheel imports cleanly and applicable operator tests pass
+- Shared hardware results are linked for the final revision
 - Version claims in `compatibility.md` / `README.md` match reality
 - `ruff check .` and `ruff format --check .` pass — see [[pre-pr-checks]]
 
@@ -236,9 +178,8 @@ the next codegen run. Fix the generator.
 **Porting the ArrayRef exception list from another version branch.** That list
 *is* the version-specific knowledge. Re-derive it.
 
-**Installing CUDA torch to make an error go away.** It will make errors go away,
-including the ones that indicate the external-libtorch path is broken. Keep the
-env CPU-only.
+**Changing torch distribution mid-port.** This changes the ABI being tested.
+Keep each set of measurements tied to one environment.
 
 **Treating a green suite on one chip as a green port.** This skill is
 hardware-independent, but its verification runs on whatever chip you have. Other
