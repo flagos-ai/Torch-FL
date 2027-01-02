@@ -172,6 +172,9 @@ Native Host compiles the launch code for supported FlagGems kernels when you bui
 
 ## Contributing
 
+See [Automated AI review](docs/development/ai-reviewer.md) for the Octopus
+review process, maintainer commands and manual merge requirements.
+
 Contributions are welcome in these areas:
 
 - **Operators**: Add missing operators or optimize existing implementations for specific backends.

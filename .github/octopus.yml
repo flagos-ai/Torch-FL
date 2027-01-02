@@ -1,0 +1,12 @@
+repository: "flagos-ai/Torch-FL"
+repositoryId: 1203568478
+branch: "main"
+ownerId: 12846585
+ownerLogin: "lvyufeng"
+workflowId: 277204586
+check: "PR hardware parity"
+model: "deepseek-v4.1-flash"
+focus: "Check operator routing, dtype and device correctness, CPU fallback, cross-platform regressions and wheel compatibility."
+manualPaths: [".github/", "SECURITY.md", "CODEOWNERS", "docs/CODEOWNERS", "scripts/", "cmake/", "CMakeLists.txt", "setup.py", "pyproject.toml", ".gitmodules", "docker/", "Dockerfile", "AGENTS.md"]
+pauseLabels: ["do-not-merge", "needs-human", "wip"]
+autoMerge: true
