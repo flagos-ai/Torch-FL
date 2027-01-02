@@ -219,7 +219,9 @@ def test_cache_transfer_decisions(
     steps = _steps(workflow)
     lookup = next(step for step in steps if step.get("id") == "pip-cache-lookup")
     restore = next(step for step in steps if step.get("id") == "pip-cache")
-    upload = next(step for step in steps if step.get("uses") == "actions/cache/save@v4")
+    (upload,) = [
+        step for step in steps if step.get("uses", "").startswith("actions/cache/save@")
+    ]
     states = {
         "pip-cache-lookup": {
             "outcome": lookup_outcome,
