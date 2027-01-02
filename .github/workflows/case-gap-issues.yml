@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Check out submitted case-gap data
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.registry_repository || inputs.checkout_repository || github.repository }}
           ref: ${{ inputs.registry_ref || inputs.checkout_ref || github.sha }}
@@ -73,7 +73,7 @@ jobs:
       # Run the controller from the trusted base so a pull request cannot
       # rewrite the gate that judges its own submitted data.
       - name: Check out trusted issue query
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.checkout_repository || github.repository }}
           ref: ${{ inputs.checkout_ref || github.sha }}
